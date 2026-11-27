@@ -9,6 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { embed, getEmbeddingModelName } from "./embeddings.js";
 import { ObError, docsLink, type ErrorCode } from "./errors.js";
+import { partTokens, wordTokens } from "./search.js";
 import {
   insertThought,
   invalidateThought,
@@ -225,6 +226,10 @@ function boundedText(field: string, max: number) {
     .max(max);
 }
 
+/** The first line of a degraded search result. */
+export const DEGRADED_NOTE =
+  "Note: the vector search is not available (OB_EMBEDDING_UNAVAILABLE). These results come from the text match only.";
+
 /** The scope list for a read: all means each scope of the door. */
 function scopesFor(p: DoorProfile, scope: string): readonly string[] {
   return scope === "all" ? p.allowedScopes : [scope];
@@ -311,11 +316,27 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
           .strict(),
       },
       wrap("search_brain", p, ctx, async ({ query, scope, limit }: { query: string; scope: string; limit: number }) => {
-        const queryVector = await embed(query);
-        const thoughts = await searchThoughts(queryVector, scopesFor(p, scope), getEmbeddingModelName(), limit);
-        return {
-          text: thoughts.length === 0 ? "No matching thoughts found." : thoughts.map(formatThoughtForOutput).join("\n\n---\n\n"),
-        };
+        // If the embedding fails, the search is degraded: it returns the text list only.
+        let queryVector: number[] | null = null;
+        try {
+          queryVector = await embed(query);
+        } catch (err) {
+          const ob = classifyError(err);
+          console.error(`${ob.code}: search_brain is degraded (request ${ctx.requestId}): ${ob.message}`);
+        }
+        const degraded = queryVector === null;
+        if (degraded && partTokens(query).length === 0 && wordTokens(query).length === 0) {
+          return { text: `${DEGRADED_NOTE}\n\nNo searchable word in the query.`, degraded };
+        }
+        const thoughts = await searchThoughts({
+          query,
+          embedding: queryVector,
+          scopes: scopesFor(p, scope),
+          model: getEmbeddingModelName(),
+          limit,
+        });
+        const body = thoughts.length === 0 ? "No matching thoughts found." : thoughts.map(formatThoughtForOutput).join("\n\n---\n\n");
+        return { text: degraded ? `${DEGRADED_NOTE}\n\n${body}` : body, degraded };
       }),
     );
   }

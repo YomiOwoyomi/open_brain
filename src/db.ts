@@ -3,6 +3,7 @@ import pgvector from "pgvector/pg";
 import type { Pool } from "pg";
 import { ObError } from "./errors.js";
 import { REQUIRED_SCHEMA_VERSION, readSchemaVersion } from "./migrate.js";
+import { candidateCount, escapeLike, fuseResults, partTokens, toTsQuery, wordTokens } from "./search.js";
 
 export interface ThoughtRow {
   id: string;
@@ -306,29 +307,94 @@ function parsePgVector(s: string): number[] {
   return trimmed.split(",").map((n) => parseFloat(n.trim()));
 }
 
+/** The input of one hybrid search. */
+export interface SearchParams {
+  /** The query text, for the part tokens and the word tokens. */
+  query: string;
+  /** The query embedding, or null for a degraded search (text list only). */
+  embedding: number[] | null;
+  /** The scopes to search. */
+  scopes: readonly string[];
+  /** The active embedding model. The vector list uses only its rows. */
+  model: string;
+  /** The count of rows to return. */
+  limit: number;
+}
+
 /**
- * Vector search: the rows of the given scopes with the smallest cosine
- * distance to the query embedding. Only rows of the active model are used,
- * because a vector of another model is not comparable.
+ * Hybrid search: one vector list and one text list, merged with reciprocal
+ * rank fusion (see src/search.ts). Each list has max(20, limit) rows.
+ *
+ * - Vector list: the rows of the active model with the smallest cosine
+ *   distance. The query runs with index scans off, so Postgres applies the
+ *   scope filter before the limit. (The HNSW index filters after its scan
+ *   and can return too few rows for a small scope.)
+ * - Text list: the rows whose content contains a part token (ILIKE, with
+ *   % and _ escaped), or that match a word token in the full-text index.
+ *   Substring matches come first (the longest part token, then the newest
+ *   row), then the full-text matches by ts_rank. Rows of each model count.
  */
-export async function searchThoughts(
-  queryEmbedding: number[],
-  scopes: readonly string[],
-  model: string,
-  limit: number = 10
-): Promise<ThoughtRow[]> {
+export async function searchThoughts(params: SearchParams): Promise<ThoughtRow[]> {
+  const n = candidateCount(params.limit);
+  const parts = partTokens(params.query);
+  const tsQuery = toTsQuery(wordTokens(params.query));
   const client = await getPool().connect();
   try {
-    const embeddingSql = pgvector.toSql(queryEmbedding);
-    const res = await client.query<Record<string, unknown>>(
-      `SELECT ${ROW_COLUMNS}
-       FROM thoughts
-       WHERE invalidated_at IS NULL AND scope = ANY($2::text[]) AND embedding_model = $3
-       ORDER BY embedding <=> $1::vector
-       LIMIT $4`,
-      [embeddingSql, scopes, model, limit]
+    let vectorRows: Record<string, unknown>[] = [];
+    if (params.embedding) {
+      await client.query("BEGIN");
+      try {
+        // SET LOCAL ends with the transaction, so the pool connection is not changed.
+        await client.query("SET LOCAL enable_indexscan = off");
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT ${ROW_COLUMNS}
+           FROM thoughts
+           WHERE invalidated_at IS NULL AND scope = ANY($2::text[]) AND embedding_model = $3
+           ORDER BY embedding <=> $1::vector
+           LIMIT $4`,
+          [pgvector.toSql(params.embedding), params.scopes, params.model, n]
+        );
+        await client.query("COMMIT");
+        vectorRows = res.rows;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      }
+    }
+
+    let textRows: Record<string, unknown>[] = [];
+    if (parts.length > 0 || tsQuery !== null) {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT ${ROW_COLUMNS}, m.sub_len
+         FROM thoughts t
+         LEFT JOIN LATERAL (
+           SELECT max(char_length(p.tok)) AS sub_len
+           FROM unnest($2::text[], $3::text[]) AS p(tok, pat)
+           WHERE t.content ILIKE '%' || p.pat || '%' ESCAPE '\\'
+         ) m ON true
+         WHERE t.invalidated_at IS NULL AND t.scope = ANY($1::text[])
+           AND (m.sub_len IS NOT NULL
+                OR ($4::text IS NOT NULL AND t.content_tsv @@ to_tsquery('simple', $4::text)))
+         ORDER BY (m.sub_len IS NOT NULL) DESC,
+                  m.sub_len DESC NULLS LAST,
+                  CASE WHEN m.sub_len IS NOT NULL THEN t.created_at END DESC,
+                  CASE WHEN $4::text IS NOT NULL THEN ts_rank(t.content_tsv, to_tsquery('simple', $4::text)) ELSE 0 END DESC,
+                  t.created_at DESC
+         LIMIT $5`,
+        [params.scopes, parts, parts.map(escapeLike), tsQuery, n]
+      );
+      textRows = res.rows;
+    }
+
+    // Merge the two lists by id.
+    const byId = new Map<string, ThoughtRow>();
+    for (const r of [...vectorRows, ...textRows]) byId.set(r.id as string, parseThoughtRow(r));
+    const order = fuseResults(
+      vectorRows.map((r) => r.id as string),
+      textRows.map((r) => ({ id: r.id as string, substring: r.sub_len != null })),
+      params.limit
     );
-    return res.rows.map(parseThoughtRow);
+    return order.map((id) => byId.get(id)!);
   } finally {
     client.release();
   }
