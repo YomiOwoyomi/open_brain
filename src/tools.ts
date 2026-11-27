@@ -226,6 +226,41 @@ function boundedText(field: string, max: number) {
     .max(max);
 }
 
+/** The supersedes field of capture_thought (only on a profile with allowSupersede). */
+const SUPERSEDES_FIELD = z
+  .string()
+  .uuid({ message: "supersedes must be the id (a UUID) of a stored fact (OB_VALIDATION)" })
+  .optional()
+  .describe(
+    "Optional: the id of a fact that this fact replaces (for example an old filter size). The old fact becomes invalid in the same step.",
+  );
+
+/** The source that a public capture with no source stores (after the prefix). */
+const UNKNOWN_SOURCE = "unknown";
+
+/**
+ * The source field. The client value has a maximum of 64 characters in each
+ * mode, before a prefix is added. With no prefix (private door and stdio), a
+ * value that starts with "public:" fails, with no regard to case or outer
+ * spaces, so only the public door can store a public source.
+ */
+function sourceField(p: DoorProfile) {
+  const text = boundedText("source", MAX_SOURCE);
+  const field =
+    p.sourcePrefix === null
+      ? text.refine((v) => !/^public:/i.test(v.trim()), {
+          message: "source must not start with public: on this door (OB_VALIDATION)",
+        })
+      : text;
+  return field.optional().describe("Where this thought came from (e.g. cursor, claude)");
+}
+
+/** The source to store: the prefix of the door and the client value (or "unknown"). */
+function storedSource(p: DoorProfile, source: string | undefined): string | null {
+  if (p.sourcePrefix === null) return source ?? null;
+  return `${p.sourcePrefix}${source ?? UNKNOWN_SOURCE}`;
+}
+
 /** The first line of a degraded search result. */
 export const DEGRADED_NOTE =
   "Note: the vector search is not available (OB_EMBEDDING_UNAVAILABLE). These results come from the text match only.";
@@ -248,27 +283,41 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
         description:
           "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. " +
           `scope is required. ${SCOPE_GUIDANCE} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
-        // .strict(): an unknown key (for example a misspelled one) fails validation.
+        // .strict(): an unknown key (for example a misspelled one) fails
+        // validation. The public profile has no supersedes field, so a public
+        // call that sends it fails and stores nothing.
         inputSchema: z
           .object({
             content: boundedText("content", MAX_TEXT).describe("The thought or note to save"),
             scope: captureScope(p),
-            source: boundedText("source", MAX_SOURCE).optional().describe("Where this thought came from (e.g. cursor, claude)"),
+            source: sourceField(p),
+            ...(p.allowSupersede ? { supersedes: SUPERSEDES_FIELD } : ({} as { supersedes?: typeof SUPERSEDES_FIELD })),
           })
           .strict(),
       },
-      wrap("capture_thought", p, ctx, async ({ content, scope, source }: { content: string; scope: Scope; source?: string }) => {
-        // The embedding comes first: if it fails, nothing is stored.
-        const vector = await embed(content);
-        const row = await insertThought({
-          content,
-          embedding: vector,
-          source: source ?? null,
-          scope,
-          embedding_model: getEmbeddingModelName(),
-        });
-        return { text: `Captured thought (id: ${row.id}, scope: ${row.scope}). You can find it later with search_brain or list_recent.` };
-      }),
+      wrap(
+        "capture_thought",
+        p,
+        ctx,
+        async ({ content, scope, source, supersedes }: { content: string; scope: Scope; source?: string; supersedes?: unknown }) => {
+          // The schema has a supersedes field only when the profile permits it.
+          const oldId = p.allowSupersede && typeof supersedes === "string" ? supersedes : null;
+          // The embedding comes first, before a transaction opens: if it fails, nothing is stored.
+          const vector = await embed(content);
+          const row = await insertThought({
+            content,
+            embedding: vector,
+            source: storedSource(p, source),
+            scope,
+            embedding_model: getEmbeddingModelName(),
+            supersedes: oldId,
+          });
+          const replaced = oldId ? ` It replaces ${oldId}, which is now invalid.` : "";
+          return {
+            text: `Captured thought (id: ${row.id}, scope: ${row.scope}).${replaced} You can find it later with search_brain or list_recent.`,
+          };
+        },
+      ),
     );
   }
 

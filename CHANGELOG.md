@@ -26,6 +26,8 @@ What to do after the update:
 - Error codes (`OB_...`) at the start of each tool error. See `docs/errors.md`.
 - A 15-second timeout for each embedding call.
 - The `stub` embedding provider for tests.
+- `supersedes` on `capture_thought` (private door and stdio): the new fact replaces an old fact in one transaction. The errors are `OB_SUPERSEDE_NOT_FOUND`, `OB_SUPERSEDE_INVALID` and `OB_SUPERSEDE_CONFLICT`.
+- A `source` that starts with `public:` is rejected on the private door and in stdio. Only the public door stores it.
 
 ### Changed
 

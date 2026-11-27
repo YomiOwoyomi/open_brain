@@ -235,33 +235,103 @@ export async function insertThought(params: {
   scope: string;
   /** The model that made the embedding (getEmbeddingModelName()). */
   embedding_model: string;
+  /**
+   * The id of a valid fact that the new fact replaces, or null. The read,
+   * the insert and the invalidation of the old row run in one transaction.
+   */
+  supersedes?: string | null;
 }): Promise<ThoughtRow> {
   const client = await getPool().connect();
   try {
     pgvector.registerTypes(client);
-    const embeddingSql = pgvector.toSql(params.embedding);
-    const res = await client.query<ThoughtRow>(
-      `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source, scope, embedding_model)
-       VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7, $8, $9)
-       RETURNING ${ROW_COLUMNS}`,
-      [
-        params.content,
-        embeddingSql,
-        params.people ?? [],
-        params.topics ?? [],
-        params.type ?? null,
-        params.action_items ?? [],
-        params.source ?? null,
-        params.scope,
-        params.embedding_model,
-      ]
-    );
-    const row = res.rows[0];
-    if (!row) throw new Error("Insert failed");
-    return parseThoughtRow(row as unknown as Record<string, unknown>);
+    if (params.supersedes) return await insertSuperseding(client, params, params.supersedes);
+    return await insertRow(client, params);
   } finally {
     client.release();
   }
+}
+
+/** The next step of a supersede error that a new id can fix. */
+const SUPERSEDE_NEXT = "Run search_brain to find the current fact, then try again with its id.";
+
+/**
+ * Insert a fact that replaces the fact `oldId`, in one transaction:
+ *   1. Read the old row. No row gives OB_SUPERSEDE_NOT_FOUND. An invalid row
+ *      gives OB_SUPERSEDE_INVALID. Another scope gives OB_VALIDATION.
+ *   2. Insert the new row.
+ *   3. Invalidate the old row with a guarded UPDATE (WHERE invalidated_at
+ *      IS NULL). 0 rows means that a parallel capture replaced it first:
+ *      OB_SUPERSEDE_CONFLICT.
+ * Each error rolls back, so nothing is stored and the old row stays as it was.
+ * The read takes no row lock: with a lock, the second of two parallel
+ * captures would wait and then get OB_SUPERSEDE_INVALID, not the conflict.
+ */
+async function insertSuperseding(
+  client: pg.PoolClient,
+  params: Parameters<typeof insertThought>[0],
+  oldId: string
+): Promise<ThoughtRow> {
+  await client.query("BEGIN");
+  try {
+    const old = await client.query<{ scope: string; invalidated_at: Date | null; superseded_by: string | null }>(
+      "SELECT scope, invalidated_at, superseded_by FROM thoughts WHERE id = $1::uuid",
+      [oldId]
+    );
+    const row = old.rows[0];
+    if (!row) {
+      throw new ObError("OB_SUPERSEDE_NOT_FOUND", `The fact ${oldId} to replace was not found.`, SUPERSEDE_NEXT);
+    }
+    if (row.invalidated_at) {
+      const by = row.superseded_by ? `, replaced by ${row.superseded_by}` : "";
+      throw new ObError("OB_SUPERSEDE_INVALID", `The fact ${oldId} to replace is already invalid${by}.`, SUPERSEDE_NEXT);
+    }
+    if (row.scope !== params.scope) {
+      throw new ObError(
+        "OB_VALIDATION",
+        `The new fact has scope ${params.scope}, and the fact ${oldId} has scope ${row.scope}. A fact can replace only a fact of the same scope.`,
+        `Capture it again with scope ${row.scope}.`
+      );
+    }
+    const inserted = await insertRow(client, params);
+    const upd = await client.query(
+      `UPDATE thoughts
+         SET invalidated_at = now(), updated_at = now(), superseded_by = $2::uuid
+       WHERE id = $1::uuid AND invalidated_at IS NULL`,
+      [oldId, inserted.id]
+    );
+    if ((upd.rowCount ?? 0) === 0) {
+      throw new ObError("OB_SUPERSEDE_CONFLICT", `Another capture replaced the fact ${oldId}; read it first.`);
+    }
+    await client.query("COMMIT");
+    return inserted;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  }
+}
+
+/** Insert one row with the given client. */
+async function insertRow(client: pg.PoolClient, params: Parameters<typeof insertThought>[0]): Promise<ThoughtRow> {
+  const embeddingSql = pgvector.toSql(params.embedding);
+  const res = await client.query<ThoughtRow>(
+    `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source, scope, embedding_model)
+     VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7, $8, $9)
+     RETURNING ${ROW_COLUMNS}`,
+    [
+      params.content,
+      embeddingSql,
+      params.people ?? [],
+      params.topics ?? [],
+      params.type ?? null,
+      params.action_items ?? [],
+      params.source ?? null,
+      params.scope,
+      params.embedding_model,
+    ]
+  );
+  const row = res.rows[0];
+  if (!row) throw new Error("Insert failed");
+  return parseThoughtRow(row as unknown as Record<string, unknown>);
 }
 
 // Soft-delete a thought by id: mark it invalidated so it stops appearing in reads.

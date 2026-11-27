@@ -178,7 +178,7 @@ Restart the client after changing the config.
 
 | Tool | Purpose |
 |------|--------|
-| **capture_thought** | Save a thought (`content`, required `scope`, optional `source`). It is embedded and stored. Returns the row id and the scope. |
+| **capture_thought** | Save a thought (`content`, required `scope`, optional `source`). It is embedded and stored. Returns the row id and the scope. Optional `supersedes` (private door and stdio only): the id of a fact that the new fact replaces. The old fact becomes invalid in the same transaction. If the id is unknown or already invalid, the call fails and stores nothing. |
 | **search_brain** | Hybrid search in one scope: by meaning (vector) and by text (e.g. “career change”, “What size is 20x25x1?”). A row that contains a part number of the query comes first. If the embedding fails, the result has the text matches only, with a note on the first line. Each result includes its scope and its row id. |
 | **list_recent** | List recent thoughts of one scope (optional: last N days). Each result includes its scope and its row id. |
 | **brain_stats** | Count of thoughts and activity in the last 7 and 30 days. |
