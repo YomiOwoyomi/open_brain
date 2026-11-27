@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
 import { connectTools, captureStderr, type ToolClient } from "./helpers/mcp.js";
-import { closePool, countOtherModelRows, resolveDatabaseUrl } from "../src/db.js";
+import { closePool, countOtherModelRows, resolveDatabaseUrl, searchThoughts } from "../src/db.js";
 import { setTestEmbedder, stubEmbedding } from "../src/embeddings.js";
 import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, PUBLIC_ERROR_TEXT, MAX_TEXT, type DoorProfile } from "../src/tools.js";
 
@@ -186,9 +186,13 @@ test("a row of another model is absent from the vector search and present in the
     vec,
   ]);
   await sql("INSERT INTO thoughts (content, embedding, scope) VALUES ('A row with no model', $1::vector, 'house')", [vec]);
+  // The vector list: a query with no token, so only the vector list can return a row.
+  const vectorOnly = await searchThoughts({ query: "???", embedding: stubEmbedding("???"), scopes: ["house"], model: "stub", limit: 10 });
+  assert.deepEqual(vectorOnly, []);
   await withTools(PRIVATE, async (t) => {
-    const search = await t.call("search_brain", { query: "The water heater is 50 gallons", scope: "house" });
-    assert.equal(search.text, "No matching thoughts found.");
+    // The text list uses rows of each model (task P7), so the words still find the row.
+    const search = await t.call("search_brain", { query: "water heater gallons", scope: "house" });
+    assert.match(search.text, /water heater/);
     const list = await t.call("list_recent", { scope: "house" });
     assert.match(list.text, /water heater/);
   });
