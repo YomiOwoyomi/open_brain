@@ -174,27 +174,53 @@ Restart the client after changing the config.
 
 ## MCP tools
 
+> **Breaking change (unreleased).** `capture_thought`, `search_brain` and `list_recent` now require `scope`. A call with no `scope` fails. Each tool also rejects an unknown key, for example a misspelled one. The server needs Node.js 22 or later (`engines >=22`). After you update, run `npm run build`, then `npm run migrate`, and update the capture instructions of each client. See [CHANGELOG.md](CHANGELOG.md).
+
 | Tool | Purpose |
 |------|--------|
-| **capture_thought** | Save a thought (content + optional source). It is embedded and stored. Returns the row id. |
-| **search_brain** | Semantic search by meaning (e.g. “career change”, “meeting with Sarah”). Each result includes its row id. |
-| **list_recent** | List recent thoughts (optional: last N days). Each result includes its row id. |
+| **capture_thought** | Save a thought (`content`, required `scope`, optional `source`). It is embedded and stored. Returns the row id and the scope. |
+| **search_brain** | Search by meaning in one scope (e.g. “career change”, “meeting with Sarah”). Each result includes its scope and its row id. |
+| **list_recent** | List recent thoughts of one scope (optional: last N days). Each result includes its scope and its row id. |
 | **brain_stats** | Count of thoughts and activity in the last 7 and 30 days. |
 | **invalidate_thought** | Soft-delete a thought by id. It stops appearing in `search_brain`, `list_recent`, and `brain_stats`. The row is hidden, not deleted — reversible in SQL if needed. |
+
+`scope` has one of these values:
+
+| Value | Use |
+|---|---|
+| `house` | Home facts, for example filter sizes and part numbers. |
+| `work` | Project facts. |
+| `general` | Each other fact. A row from before the migration gets `general`. |
+| `all` | Search and list only: each scope. Use it only when the user asks across topics. |
+
+Limits: `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. The limit counts UTF-16 units, as JavaScript does.
+
+An error starts with a stable code, for example `OB_EMBEDDING_UNAVAILABLE`. See [docs/errors.md](docs/errors.md) for each code and its fix.
 
 All tools return plain text so any model can interpret the results. `search_brain`, `list_recent`, and `brain_stats` automatically exclude invalidated thoughts. To invalidate, pass the id from any result to `invalidate_thought`.
 
 ## Embedding model
 
-By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions). If `EMBEDDING_PROVIDER=ollama` (or `OPENAI_API_KEY` is unset and `OLLAMA_HOST` is set), it uses **Ollama `nomic-embed-text`** (768 dimensions). If `EMBEDDING_PROVIDER=google` or `gemini`, it uses **Google Gemini text-embedding** (768 dimensions via `outputDimensionality`). Use the matching schema: [schema.sql](schema.sql) for OpenAI (1536 dims), [schema-ollama.sql](schema-ollama.sql) for Ollama or Google (768 dims). Do not change the embedding model without re-embedding existing rows.
+By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions). If `EMBEDDING_PROVIDER=ollama` (or `OPENAI_API_KEY` is unset and `OLLAMA_HOST` is set), it uses **Ollama `nomic-embed-text`** (768 dimensions). If `EMBEDDING_PROVIDER=google` or `gemini`, it uses **Google Gemini text-embedding** (768 dimensions via `outputDimensionality`). Use the matching schema: [schema.sql](schema.sql) for OpenAI (1536 dims), [schema-ollama.sql](schema-ollama.sql) for Ollama or Google (768 dims). Do not change the embedding model without re-embedding existing rows. Each row records its model in `embedding_model`. The vector search uses only the rows of the active model; a row of another model (or with no model) is still in `list_recent`. `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. The value `stub` is for tests only.
+
+### Migrations
+
+`npm run migrate` applies the schema file of the provider and each file in `migrations/` that the table `schema_migrations` does not record. It is safe to run again. Run `npm run build` first, because the script uses `dist/`.
+
+1. Make sure that `DATABASE_URL` in `.env` names the correct database.
+2. Run `npm run build`.
+3. Run `npm run migrate`. The output is `OK: applied migration 1` the first time, and `OK: the database is current` after that.
 
 ## Project layout
 
 - `schema.sql` – Postgres + pgvector schema for OpenAI (1536 dims). `schema-ollama.sql` for Ollama/Google (768 dims). Both include `updated_at` and `invalidated_at` for soft-delete support.
-- `src/index.ts` – MCP server: 5 tools (capture, search, list, stats, invalidate).
+- `src/index.ts` – Start file: makes the MCP server and starts stdio.
+- `src/tools.ts` – The 5 tools (capture, search, list, stats, invalidate), the door profiles and the one error wrapper.
+- `src/errors.ts` – The `OB_` error codes. `docs/errors.md` explains each code.
+- `src/migrate.ts` and `migrations/` – The migrations that `npm run migrate` applies.
 - `src/db.ts` – Postgres queries: insert, semantic search, recent list, stats, and soft-delete (all reads filter `WHERE invalidated_at IS NULL`).
 - `src/embeddings.ts` – Embedding calls (OpenAI, Google Gemini, or Ollama, env-driven).
-- `scripts/` – `init-db.mjs` (create schema), `test-env.mjs` (validate config), `test-save.mjs` (insert test thought), `encode-password.mjs` (URL-encode a DB password with special chars), `check-no-secrets.mjs` and `secret-scan.mjs` (secret scan of the tracked files).
+- `scripts/` – `init-db.mjs` (create schema), `migrate.mjs` (apply the migrations), `test-env.mjs` (validate config), `test-save.mjs` (insert test thought), `encode-password.mjs` (URL-encode a DB password with special chars), `check-no-secrets.mjs` and `secret-scan.mjs` (secret scan of the tracked files).
 - `test/` – Tests for `npm test`. The pure tests need no database. For the database tests, see "Tests" in `AGENTS.md`.
 
 ## Publishing to npm

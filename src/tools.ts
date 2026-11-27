@@ -7,7 +7,7 @@
 // process and no port.
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { embed } from "./embeddings.js";
+import { embed, getEmbeddingModelName } from "./embeddings.js";
 import { ObError, docsLink, type ErrorCode } from "./errors.js";
 import {
   insertThought,
@@ -174,30 +174,95 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
   };
 }
 
+/** The maximum length of content and query. The embedders cut a text at 8192 characters. */
+export const MAX_TEXT = 8192;
+
+/** The maximum length of the source value that the client sends. */
+export const MAX_SOURCE = 64;
+
+/** The guidance line of each tool description. */
+const SCOPE_GUIDANCE =
+  "Use `house` for home facts and `work` for project facts. Use `all` only when the user asks across topics.";
+
+/** The validation message for scope. It lists the scopes of the door. */
+function scopeMessage(p: DoorProfile): string {
+  return `scope is required. Use one of: ${p.allowedScopes.join(", ")} (search and list also accept all) (OB_VALIDATION)`;
+}
+
+/** The scope field of capture_thought: one scope of the door. */
+function captureScope(p: DoorProfile) {
+  const message = scopeMessage(p);
+  return z
+    .enum(p.allowedScopes as [Scope, ...Scope[]], { errorMap: () => ({ message }) })
+    .describe(`The scope of the fact: ${p.allowedScopes.join(", ")}. ${SCOPE_GUIDANCE}`);
+}
+
+/** The scope field of search_brain and list_recent: one scope of the door, or all. */
+function readScope(p: DoorProfile) {
+  const message = scopeMessage(p);
+  return z
+    .enum(["all", ...p.allowedScopes] as [string, ...string[]], { errorMap: () => ({ message }) })
+    .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${SCOPE_GUIDANCE}`);
+}
+
+/**
+ * A text field with a length of 1 to `max` characters. The message names the
+ * limit and the actual length. (A length counts UTF-16 units, as JavaScript does.)
+ */
+function boundedText(field: string, max: number) {
+  return z
+    .string({
+      errorMap: (issue, ctx) => {
+        if (issue.code === "too_big") {
+          return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${max} (OB_VALIDATION)` };
+        }
+        if (issue.code === "too_small") return { message: `${field} is empty. Give at least 1 character (OB_VALIDATION)` };
+        if (issue.code === "invalid_type") return { message: `${field} is required and must be text (OB_VALIDATION)` };
+        return { message: ctx.defaultError };
+      },
+    })
+    .min(1)
+    .max(max);
+}
+
+/** The scope list for a read: all means each scope of the door. */
+function scopesFor(p: DoorProfile, scope: string): readonly string[] {
+  return scope === "all" ? p.allowedScopes : [scope];
+}
+
 /** Add the tools of one profile to the server. */
 export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: RequestContext = NOOP_CONTEXT): void {
   const has = (t: ToolName) => p.tools.includes(t);
 
-  // capture_thought: add a thought (content + optional source); embed and store in Postgres
+  // capture_thought: add a thought (content, scope, optional source); embed and store in Postgres
   if (has("capture_thought")) {
     server.registerTool(
       "capture_thought",
       {
         title: "Capture thought",
         description:
-          "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. Optional: set source (e.g. 'cursor', 'claude', 'slack').",
+          "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. " +
+          `scope is required. ${SCOPE_GUIDANCE} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
         // .strict(): an unknown key (for example a misspelled one) fails validation.
         inputSchema: z
           .object({
-            content: z.string().describe("The thought or note to save"),
-            source: z.string().optional().describe("Where this thought came from (e.g. cursor, claude)"),
+            content: boundedText("content", MAX_TEXT).describe("The thought or note to save"),
+            scope: captureScope(p),
+            source: boundedText("source", MAX_SOURCE).optional().describe("Where this thought came from (e.g. cursor, claude)"),
           })
           .strict(),
       },
-      wrap("capture_thought", p, ctx, async ({ content, source }: { content: string; source?: string }) => {
+      wrap("capture_thought", p, ctx, async ({ content, scope, source }: { content: string; scope: Scope; source?: string }) => {
+        // The embedding comes first: if it fails, nothing is stored.
         const vector = await embed(content);
-        const row = await insertThought({ content, embedding: vector, source: source ?? null });
-        return { text: `Captured thought (id: ${row.id}). You can find it later with search_brain or list_recent.` };
+        const row = await insertThought({
+          content,
+          embedding: vector,
+          source: source ?? null,
+          scope,
+          embedding_model: getEmbeddingModelName(),
+        });
+        return { text: `Captured thought (id: ${row.id}, scope: ${row.scope}). You can find it later with search_brain or list_recent.` };
       }),
     );
   }
@@ -228,24 +293,26 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
     );
   }
 
-  // search_brain: semantic search by meaning
+  // search_brain: search by meaning in the given scope
   if (has("search_brain")) {
     server.registerTool(
       "search_brain",
       {
         title: "Search brain",
         description:
-          "Search your Open Brain by meaning. Give a natural language query (e.g. 'career change', 'meeting with Sarah'); returns the most relevant thoughts.",
+          "Search your Open Brain by meaning. Give a natural language query (e.g. 'career change', 'meeting with Sarah'); returns the most relevant thoughts. " +
+          `scope is required. ${SCOPE_GUIDANCE}`,
         inputSchema: z
           .object({
-            query: z.string().describe("What to search for (by meaning)"),
+            query: boundedText("query", MAX_TEXT).describe("What to search for (by meaning)"),
+            scope: readScope(p),
             limit: z.number().min(1).max(50).optional().default(10),
           })
           .strict(),
       },
-      wrap("search_brain", p, ctx, async ({ query, limit }: { query: string; limit: number }) => {
+      wrap("search_brain", p, ctx, async ({ query, scope, limit }: { query: string; scope: string; limit: number }) => {
         const queryVector = await embed(query);
-        const thoughts = await searchThoughts(queryVector, limit);
+        const thoughts = await searchThoughts(queryVector, scopesFor(p, scope), getEmbeddingModelName(), limit);
         return {
           text: thoughts.length === 0 ? "No matching thoughts found." : thoughts.map(formatThoughtForOutput).join("\n\n---\n\n"),
         };
@@ -253,22 +320,25 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
     );
   }
 
-  // list_recent: list recent thoughts (optionally filter by days)
+  // list_recent: list recent thoughts of the given scope (optionally filter by days)
   if (has("list_recent")) {
     server.registerTool(
       "list_recent",
       {
         title: "List recent thoughts",
-        description: "List thoughts you captured recently. Optionally limit to the last N days (e.g. 7 for this week).",
+        description:
+          "List thoughts you captured recently. Optionally limit to the last N days (e.g. 7 for this week). " +
+          `scope is required. ${SCOPE_GUIDANCE}`,
         inputSchema: z
           .object({
+            scope: readScope(p),
             limit: z.number().min(1).max(100).optional().default(20),
             days: z.number().min(1).optional().describe("Only show thoughts from the last N days"),
           })
           .strict(),
       },
-      wrap("list_recent", p, ctx, async ({ limit, days }: { limit: number; days?: number }) => {
-        const thoughts = await listRecentThoughts(limit, days);
+      wrap("list_recent", p, ctx, async ({ scope, limit, days }: { scope: string; limit: number; days?: number }) => {
+        const thoughts = await listRecentThoughts(scopesFor(p, scope), limit, days);
         return {
           text: thoughts.length === 0 ? "No thoughts in this range." : thoughts.map(formatThoughtForOutput).join("\n\n---\n\n"),
         };
@@ -276,7 +346,7 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
     );
   }
 
-  // brain_stats: counts and activity
+  // brain_stats: counts and activity of the scopes of the door
   if (has("brain_stats")) {
     server.registerTool(
       "brain_stats",
@@ -286,7 +356,7 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
         inputSchema: z.object({}).strict(),
       },
       wrap("brain_stats", p, ctx, async () => {
-        const stats = await getBrainStats();
+        const stats = await getBrainStats(p.allowedScopes);
         return { text: `Total thoughts: ${stats.total}\nLast 7 days: ${stats.last_7_days}\nLast 30 days: ${stats.last_30_days}` };
       }),
     );

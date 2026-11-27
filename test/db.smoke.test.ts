@@ -13,6 +13,6 @@ test("the helper prepares the schema, and brain_stats returns zero", dbTestOptio
   // TEST_DATABASE_URL, so this test fails if the pool reads DATABASE_URL.
   process.env.DATABASE_URL = "postgresql://u:p@localhost:1/brain";
   await prepareTestDatabase();
-  const stats = await getBrainStats();
+  const stats = await getBrainStats(["house", "work", "general"]);
   assert.deepEqual(stats, { total: 0, last_7_days: 0, last_30_days: 0 });
 });

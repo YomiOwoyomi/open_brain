@@ -43,7 +43,7 @@ test("brain_stats, list_recent and invalidate_thought answer as before", dbTestO
     assert.equal(stats.isError, false);
     assert.equal(stats.text, "Total thoughts: 1\nLast 7 days: 1\nLast 30 days: 1");
 
-    const recent = await tools.call("list_recent", {});
+    const recent = await tools.call("list_recent", { scope: "all" });
     assert.match(recent.text, /The furnace filter is 20x25x1/);
     assert.match(recent.text, new RegExp(`id: ${id}`));
 
@@ -52,7 +52,7 @@ test("brain_stats, list_recent and invalidate_thought answer as before", dbTestO
     const again = await tools.call("invalidate_thought", { id });
     assert.match(again.text, /^No active thought /);
 
-    const empty = await tools.call("list_recent", {});
+    const empty = await tools.call("list_recent", { scope: "all" });
     assert.equal(empty.text, "No thoughts in this range.");
   } finally {
     await tools.close();

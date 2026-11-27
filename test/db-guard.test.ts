@@ -164,13 +164,13 @@ test("getPool refuses a changed URL until closePool runs", async (t) => {
   // Port 1 has no server, so each query fails with a connection error.
   // The first call makes the pool.
   process.env.TEST_DATABASE_URL = "postgresql://u:p@localhost:1/a_test";
-  await assert.rejects(getBrainStats(), (e: Error) => !/URL changed/.test(e.message));
+  await assert.rejects(getBrainStats(["general"]), (e: Error) => !/URL changed/.test(e.message));
   // A different URL: the old pool must not be used.
   process.env.TEST_DATABASE_URL = "postgresql://u:p@localhost:2/a_test";
-  await assert.rejects(getBrainStats(), /URL changed/);
+  await assert.rejects(getBrainStats(["general"]), /URL changed/);
   // After closePool, a new pool with the new URL is made.
   await closePool();
-  await assert.rejects(getBrainStats(), (e: Error) => !/URL changed/.test(e.message));
+  await assert.rejects(getBrainStats(["general"]), (e: Error) => !/URL changed/.test(e.message));
 });
 
 test("a DATABASE_URL with no host or port uses the pg defaults in the comparison", () => {

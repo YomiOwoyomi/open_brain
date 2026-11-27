@@ -13,8 +13,13 @@ export interface ThoughtRow {
   type: string | null;
   action_items: string[];
   source: string | null;
+  /** house, work or general. */
+  scope: string;
   created_at: Date;
 }
+
+/** The columns that each read returns, in the form that parseThoughtRow() reads. */
+const ROW_COLUMNS = "id, content, embedding::text, people, topics, type, action_items, source, scope, created_at";
 
 let pool: Pool | null = null;
 /** The URL that the current pool uses. getPool() compares it with each call. */
@@ -226,15 +231,18 @@ export async function insertThought(params: {
   type?: string | null;
   action_items?: string[];
   source?: string | null;
+  scope: string;
+  /** The model that made the embedding (getEmbeddingModelName()). */
+  embedding_model: string;
 }): Promise<ThoughtRow> {
   const client = await getPool().connect();
   try {
     pgvector.registerTypes(client);
     const embeddingSql = pgvector.toSql(params.embedding);
     const res = await client.query<ThoughtRow>(
-      `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source)
-       VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7)
-       RETURNING id, content, embedding::text, people, topics, type, action_items, source, created_at`,
+      `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source, scope, embedding_model)
+       VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7, $8, $9)
+       RETURNING ${ROW_COLUMNS}`,
       [
         params.content,
         embeddingSql,
@@ -243,6 +251,8 @@ export async function insertThought(params: {
         params.type ?? null,
         params.action_items ?? [],
         params.source ?? null,
+        params.scope,
+        params.embedding_model,
       ]
     );
     const row = res.rows[0];
@@ -284,6 +294,7 @@ function parseThoughtRow(row: Record<string, unknown>): ThoughtRow {
     type: (row.type as string | null) ?? null,
     action_items: (row.action_items as string[]) ?? [],
     source: (row.source as string | null) ?? null,
+    scope: row.scope as string,
     created_at: new Date(row.created_at as string),
   };
 }
@@ -295,20 +306,27 @@ function parsePgVector(s: string): number[] {
   return trimmed.split(",").map((n) => parseFloat(n.trim()));
 }
 
+/**
+ * Vector search: the rows of the given scopes with the smallest cosine
+ * distance to the query embedding. Only rows of the active model are used,
+ * because a vector of another model is not comparable.
+ */
 export async function searchThoughts(
   queryEmbedding: number[],
+  scopes: readonly string[],
+  model: string,
   limit: number = 10
 ): Promise<ThoughtRow[]> {
   const client = await getPool().connect();
   try {
     const embeddingSql = pgvector.toSql(queryEmbedding);
     const res = await client.query<Record<string, unknown>>(
-      `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
+      `SELECT ${ROW_COLUMNS}
        FROM thoughts
-       WHERE invalidated_at IS NULL
+       WHERE invalidated_at IS NULL AND scope = ANY($2::text[]) AND embedding_model = $3
        ORDER BY embedding <=> $1::vector
-       LIMIT $2`,
-      [embeddingSql, limit]
+       LIMIT $4`,
+      [embeddingSql, scopes, model, limit]
     );
     return res.rows.map(parseThoughtRow);
   } finally {
@@ -316,7 +334,9 @@ export async function searchThoughts(
   }
 }
 
+/** The newest rows of the given scopes, optionally only of the last `days` days. */
 export async function listRecentThoughts(
+  scopes: readonly string[],
   limit: number = 20,
   days?: number
 ): Promise<ThoughtRow[]> {
@@ -324,22 +344,23 @@ export async function listRecentThoughts(
   try {
     if (days != null) {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
+        `SELECT ${ROW_COLUMNS}
          FROM thoughts
-         WHERE invalidated_at IS NULL AND created_at >= now() - ($2::text || ' days')::interval
+         WHERE invalidated_at IS NULL AND scope = ANY($3::text[])
+           AND created_at >= now() - ($2::text || ' days')::interval
          ORDER BY created_at DESC
          LIMIT $1`,
-        [limit, days]
+        [limit, days, scopes]
       );
       return res.rows.map(parseThoughtRow);
     }
     const res = await client.query<Record<string, unknown>>(
-      `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
+      `SELECT ${ROW_COLUMNS}
        FROM thoughts
-       WHERE invalidated_at IS NULL
+       WHERE invalidated_at IS NULL AND scope = ANY($2::text[])
        ORDER BY created_at DESC
        LIMIT $1`,
-      [limit]
+      [limit, scopes]
     );
     return res.rows.map(parseThoughtRow);
   } finally {
@@ -347,7 +368,8 @@ export async function listRecentThoughts(
   }
 }
 
-export async function getBrainStats(): Promise<{
+/** Counts of the valid rows of the given scopes (the scope list of the door). */
+export async function getBrainStats(scopes: readonly string[]): Promise<{
   total: number;
   last_7_days: number;
   last_30_days: number;
@@ -360,7 +382,8 @@ export async function getBrainStats(): Promise<{
          count(*) FILTER (WHERE created_at >= now() - interval '7 days')::text AS last_7,
          count(*) FILTER (WHERE created_at >= now() - interval '30 days')::text AS last_30
        FROM thoughts
-       WHERE invalidated_at IS NULL`
+       WHERE invalidated_at IS NULL AND scope = ANY($1::text[])`,
+      [scopes]
     );
     const row = res.rows[0];
     return {
@@ -373,6 +396,18 @@ export async function getBrainStats(): Promise<{
   }
 }
 
+/**
+ * The count of valid rows whose embedding_model is not the active model
+ * (NULL counts as another model). The vector search does not see these rows.
+ */
+export async function countOtherModelRows(model: string): Promise<number> {
+  const res = await getPool().query<{ n: string }>(
+    "SELECT count(*)::text AS n FROM thoughts WHERE invalidated_at IS NULL AND embedding_model IS DISTINCT FROM $1",
+    [model]
+  );
+  return parseInt(res.rows[0]?.n ?? "0", 10);
+}
+
 export function formatThoughtForOutput(t: ThoughtRow): string {
   const meta: string[] = [];
   if (t.people?.length) meta.push(`People: ${t.people.join(", ")}`);
@@ -380,5 +415,5 @@ export function formatThoughtForOutput(t: ThoughtRow): string {
   if (t.type) meta.push(`Type: ${t.type}`);
   if (t.action_items?.length) meta.push(`Action items: ${t.action_items.join("; ")}`);
   const metaLine = meta.length ? `[${meta.join(" | ")}]\n` : "";
-  return `${metaLine}${t.content}\n— ${t.created_at.toISOString().slice(0, 10)}${t.source ? ` (${t.source})` : ""} · id: ${t.id}`;
+  return `${metaLine}${t.content}\n— ${t.created_at.toISOString().slice(0, 10)}${t.source ? ` (${t.source})` : ""} · scope: ${t.scope} · id: ${t.id}`;
 }
