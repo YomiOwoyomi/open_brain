@@ -13,9 +13,13 @@ import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const provider = (process.env.EMBEDDING_PROVIDER || "").toLowerCase();
+const provider = (process.env.EMBEDDING_PROVIDER || "").trim().toLowerCase();
+if (!["", "openai", "google", "gemini", "ollama", "stub"].includes(provider)) {
+  console.error("FAIL: EMBEDDING_PROVIDER has an unknown value. Use one of: openai, google, ollama, stub.");
+  process.exit(1);
+}
 const use768 =
-  provider === "ollama" || provider === "google" || provider === "gemini";
+  provider === "ollama" || provider === "google" || provider === "gemini" || provider === "stub";
 const schemaFile = use768 ? "schema-ollama.sql" : "schema.sql";
 const schemaPath = join(__dirname, "..", schemaFile);
 const dims = use768 ? 768 : 1536;
