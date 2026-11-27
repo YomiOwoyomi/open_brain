@@ -38,6 +38,7 @@ async function main() {
     await client.connect();
     await client.query(sql);
     console.log(`OK: thoughts table created (${dims} dimensions, ${schemaFile}).`);
+    console.log("Next: run npm run migrate. It applies the schema and the migrations (scope, search), and it is safe to run again.");
   } catch (err) {
     console.error("FAIL:", err.message);
     process.exit(1);

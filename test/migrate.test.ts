@@ -1,0 +1,154 @@
+// Tests of the migration (task P4, Gate 1 items G5 and G9, Gate 2 item G11).
+//
+// Some tests drop the tables of the test database to start from an old
+// schema. The guard in resolveDatabaseUrl() makes sure that it is the test
+// database. Each test that drops a table runs prepareTestDatabase() again
+// at the end, so the next test file starts from the current schema.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import pg from "pg";
+import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
+import { checkSchemaVersion, closePool, resolveDatabaseUrl } from "../src/db.js";
+import { applyMigrations, listMigrations, readSchemaVersion, REQUIRED_SCHEMA_VERSION } from "../src/migrate.js";
+import { ObError } from "../src/errors.js";
+
+const ROOT = join(import.meta.dirname, "..");
+
+after(async () => {
+  await closePool();
+});
+
+/** Run fn with one connected client of the test database. */
+async function withClient<T>(fn: (c: pg.Client) => Promise<T>): Promise<T> {
+  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end();
+  }
+}
+
+/** A text picture of the thoughts table: its columns, constraints and indexes. */
+async function schemaPicture(c: pg.Client): Promise<string> {
+  const cols = await c.query(
+    "SELECT column_name, data_type, is_nullable, column_default, is_generated FROM information_schema.columns WHERE table_name = 'thoughts' ORDER BY column_name",
+  );
+  const cons = await c.query("SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'thoughts'::regclass ORDER BY conname");
+  const idx = await c.query("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'thoughts' ORDER BY indexname");
+  return JSON.stringify([cols.rows, cons.rows, idx.rows]);
+}
+
+/** Drop the tables, so a test can start from the schema of an older version. */
+async function dropAll(c: pg.Client): Promise<void> {
+  await c.query("DROP TABLE IF EXISTS thoughts, schema_migrations");
+}
+
+/** A vector literal with n values. */
+const vector = (n: number) => `[${new Array(n).fill(0.1).join(",")}]`;
+
+test("the highest migration file is the version that the code needs", () => {
+  const versions = listMigrations().map((m) => m.version);
+  assert.deepEqual(versions, [1]);
+  assert.equal(Math.max(...versions), REQUIRED_SCHEMA_VERSION);
+});
+
+test("a second run gives no error and no change, and schema_migrations has version 1", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  await withClient(async (c) => {
+    const before = await schemaPicture(c);
+    assert.deepEqual(await applyMigrations(c), []);
+    assert.equal(await schemaPicture(c), before);
+    // The file itself is idempotent too: a run by hand changes nothing.
+    await c.query(readFileSync(join(ROOT, "migrations", "001-scope-hybrid.sql"), "utf8"));
+    assert.equal(await schemaPicture(c), before);
+    assert.equal(await readSchemaVersion(c), 1);
+  });
+});
+
+test("a row with scope = 'garden' is rejected by the CHECK", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  await withClient(async (c) => {
+    await assert.rejects(
+      c.query("INSERT INTO thoughts (content, embedding, scope) VALUES ('x', $1::vector, 'garden')", [vector(768)]),
+      (err: { code?: string }) => err.code === "23514",
+    );
+  });
+});
+
+test("the migration on a database with rows sets scope, and sets embedding_model on 768-value rows only", dbTestOptions(), async () => {
+  try {
+    // 768 values: the Ollama schema.
+    await withClient(async (c) => {
+      await dropAll(c);
+      await c.query(readFileSync(join(ROOT, "schema-ollama.sql"), "utf8"));
+      await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(768)]);
+      assert.deepEqual(await applyMigrations(c), [1]);
+      const rows = (await c.query("SELECT scope, embedding_model FROM thoughts")).rows;
+      assert.deepEqual(rows, [{ scope: "general", embedding_model: "nomic-embed-text" }]);
+    });
+    // 1536 values: the OpenAI schema. The row keeps NULL (G9).
+    await withClient(async (c) => {
+      await dropAll(c);
+      await c.query(readFileSync(join(ROOT, "schema.sql"), "utf8"));
+      await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(1536)]);
+      assert.deepEqual(await applyMigrations(c, "schema.sql"), [1]);
+      const rows = (await c.query("SELECT scope, embedding_model FROM thoughts")).rows;
+      assert.deepEqual(rows, [{ scope: "general", embedding_model: null }]);
+    });
+  } finally {
+    await withClient(dropAll);
+    await prepareTestDatabase();
+  }
+});
+
+test("a database at version 0 gives OB_SCHEMA_OLD, and a current one passes", dbTestOptions(), async () => {
+  try {
+    await prepareTestDatabase();
+    assert.equal(await checkSchemaVersion(), 1);
+    await withClient((c) => c.query("DROP TABLE schema_migrations"));
+    await assert.rejects(checkSchemaVersion(), (err: unknown) => {
+      assert.ok(err instanceof ObError);
+      assert.equal(err.code, "OB_SCHEMA_OLD");
+      assert.match(err.message, /version 0/);
+      assert.equal(err.next, "Run: npm run migrate");
+      return true;
+    });
+  } finally {
+    await prepareTestDatabase();
+  }
+});
+
+test("a failed migration rolls back and records no version", dbTestOptions(), async () => {
+  try {
+    await withClient(async (c) => {
+      await dropAll(c);
+      await c.query(readFileSync(join(ROOT, "schema-ollama.sql"), "utf8"));
+      // The migration file runs, then the version insert fails on this CHECK.
+      // The whole transaction must roll back, also the columns of the file.
+      await c.query("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY CHECK (version > 5), applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
+      await assert.rejects(applyMigrations(c));
+      const cols = (await c.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'thoughts' AND column_name = 'scope'")).rows;
+      assert.deepEqual(cols, [], "the scope column was rolled back");
+      assert.equal((await c.query("SELECT count(*)::int AS n FROM schema_migrations")).rows[0].n, 0);
+    });
+  } finally {
+    await withClient(dropAll);
+    await prepareTestDatabase();
+  }
+});
+
+test("npm run migrate refuses to run with OPEN_BRAIN_TEST=1 and connects to nothing", () => {
+  const res = spawnSync(process.execPath, [join(ROOT, "scripts", "migrate.mjs")], {
+    cwd: ROOT,
+    // A DATABASE_URL with no server: the script must stop before it reads it.
+    env: { ...process.env, OPEN_BRAIN_TEST: "1", DATABASE_URL: "postgresql://u:p@localhost:1/brain" },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /refuses to run with OPEN_BRAIN_TEST=1/);
+  assert.doesNotMatch(res.stdout, /OK:/);
+});

@@ -12,15 +12,11 @@
 //      in "_test", and it must not be the database of DATABASE_URL.
 //   3. No test file imports dotenv, so a local .env is never read by a test.
 import pg from "pg";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { resolveDatabaseUrl } from "../../src/db.js";
+import { applyMigrations } from "../../src/migrate.js";
 
 // Rule 1: turn on test mode at load time.
 process.env.OPEN_BRAIN_TEST = "1";
-
-/** The repository root, one folder above test/. */
-const ROOT = join(import.meta.dirname, "..", "..");
 
 /**
  * The skip option for a database test.
@@ -39,7 +35,7 @@ export function dbTestOptions(env: NodeJS.ProcessEnv = process.env): { skip: str
 }
 
 /**
- * Prepare the test database: check the guards, apply the schema, and remove
+ * Prepare the test database: check the guards, apply the migrations, and remove
  * each row. Call it at the start of each database test file.
  * The guards run before any connection is made.
  */
@@ -50,9 +46,9 @@ export async function prepareTestDatabase(env: NodeJS.ProcessEnv = process.env):
   const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
   await client.connect();
   try {
-    // The schema file is idempotent (CREATE ... IF NOT EXISTS).
-    // A later task replaces this with the migrate script.
-    await client.query(readFileSync(join(ROOT, "schema-ollama.sql"), "utf8"));
+    // The same function that npm run migrate calls, with the guarded URL.
+    // The helper never starts the script: the script reads .env (G11).
+    await applyMigrations(client);
     await client.query("TRUNCATE thoughts");
   } finally {
     await client.end();

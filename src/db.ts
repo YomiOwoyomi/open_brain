@@ -1,6 +1,8 @@
 import pg from "pg";
 import pgvector from "pgvector/pg";
 import type { Pool } from "pg";
+import { ObError } from "./errors.js";
+import { REQUIRED_SCHEMA_VERSION, readSchemaVersion } from "./migrate.js";
 
 export interface ThoughtRow {
   id: string;
@@ -196,6 +198,24 @@ export async function closePool(): Promise<void> {
     poolUrl = null;
     await current.end();
   }
+}
+
+/**
+ * Check that the database has the schema version that the code needs.
+ * Throws OB_SCHEMA_OLD when the version is lower (for example, a database
+ * that has no schema_migrations table is version 0). The HTTP doors call it
+ * at start; a later task adds that call.
+ */
+export async function checkSchemaVersion(): Promise<number> {
+  const version = await readSchemaVersion(getPool());
+  if (version < REQUIRED_SCHEMA_VERSION) {
+    throw new ObError(
+      "OB_SCHEMA_OLD",
+      `The database is at schema version ${version}, and the code needs version ${REQUIRED_SCHEMA_VERSION} (for example, the scope column).`,
+      "Run: npm run migrate",
+    );
+  }
+  return version;
 }
 
 export async function insertThought(params: {
