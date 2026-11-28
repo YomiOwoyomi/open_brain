@@ -25,8 +25,8 @@ const DIMS: Record<Provider, number> = { openai: 1536, google: 768, ollama: 768,
 /** Each embedding call fails after this time. */
 export const EMBED_TIMEOUT_MS = 15_000;
 
-/** The texts that the providers accept are cut at this length (OpenAI: one less). */
-const MAX_INPUT = 8192;
+/** The texts that the providers accept are cut at this length (OpenAI: one less). The tool schemas use the same limit. */
+export const MAX_EMBED_INPUT = 8192;
 
 let openaiClient: OpenAI | null = null;
 let googleClient: GoogleGenAI | null = null;
@@ -34,7 +34,7 @@ let googleClient: GoogleGenAI | null = null;
 /**
  * Select the provider from the environment.
  *
- * - The stub check is first. The stub is for tests only.
+ * - The stub check is first. The stub is for tests only: it needs OPEN_BRAIN_TEST=1.
  * - "gemini" is another name for "google".
  * - With no value, the old rule applies: Ollama when OLLAMA_HOST is set and
  *   no OpenAI key is set, else OpenAI.
@@ -43,7 +43,17 @@ let googleClient: GoogleGenAI | null = null;
  */
 export function resolveProvider(env: NodeJS.ProcessEnv = process.env): Provider {
   const raw = (env.EMBEDDING_PROVIDER ?? "").trim().toLowerCase();
-  if (raw === "stub") return "stub";
+  if (raw === "stub") {
+    // The stub stores hash vectors with no meaning, so a real server must never use it.
+    if (env.OPEN_BRAIN_TEST !== "1") {
+      throw new ObError(
+        "OB_CONFIG_INVALID",
+        "EMBEDDING_PROVIDER=stub is for tests only. It needs OPEN_BRAIN_TEST=1.",
+        "Use openai, google or ollama in .env.",
+      );
+    }
+    return "stub";
+  }
   if (raw === "") {
     if (!env.OPENAI_API_KEY?.trim() && env.OLLAMA_HOST?.trim()) return "ollama";
     return "openai";
@@ -114,7 +124,7 @@ async function embedGoogle(text: string, signal: AbortSignal): Promise<number[]>
   const ai = getGoogleClient();
   const response = await ai.models.embedContent({
     model: MODELS.google,
-    contents: text.slice(0, MAX_INPUT),
+    contents: text.slice(0, MAX_EMBED_INPUT),
     config: { outputDimensionality: DIMS.google, abortSignal: signal },
   });
   const vec = response.embeddings?.[0]?.values;
@@ -129,7 +139,7 @@ async function embedOllama(text: string, signal: AbortSignal): Promise<number[]>
   const res = await fetch(`${base}/api/embed`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: MODELS.ollama, input: text.slice(0, MAX_INPUT) }),
+    body: JSON.stringify({ model: MODELS.ollama, input: text.slice(0, MAX_EMBED_INPUT) }),
     signal,
   });
   // The response body is not put in the error: only the status is needed.
@@ -145,8 +155,9 @@ async function embedOllama(text: string, signal: AbortSignal): Promise<number[]>
 async function embedOpenAI(text: string, signal: AbortSignal): Promise<number[]> {
   const openai = getOpenAIClient();
   const res = await openai.embeddings.create(
-    { model: MODELS.openai, input: text.slice(0, MAX_INPUT - 1), dimensions: DIMS.openai },
-    { signal, maxRetries: 0 },
+    { model: MODELS.openai, input: text.slice(0, MAX_EMBED_INPUT - 1), dimensions: DIMS.openai },
+    // One retry for a short 429 or 5xx. The abort signal still ends the call at the timeout.
+    { signal, maxRetries: 1 },
   );
   const vec = res.data[0]?.embedding;
   if (!vec || vec.length !== DIMS.openai) throw new Error(`invalid response (expected ${DIMS.openai} values)`);

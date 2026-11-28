@@ -18,7 +18,7 @@ const has = (v) => typeof v === "string" && v.trim().length > 0;
  */
 function resolveProvider() {
   const raw = (process.env.EMBEDDING_PROVIDER || "").trim().toLowerCase();
-  if (raw === "stub") return "stub";
+  if (raw === "stub") return process.env.OPEN_BRAIN_TEST === "1" ? "stub" : "stub-outside-test";
   if (raw === "") return !has(process.env.OPENAI_API_KEY) && has(process.env.OLLAMA_HOST) ? "ollama" : "openai";
   if (raw === "gemini") return "google";
   if (raw === "openai" || raw === "google" || raw === "ollama") return raw;
@@ -32,6 +32,10 @@ function main() {
   const openaiKey = process.env.OPENAI_API_KEY;
   const googleKey = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
   const provider = resolveProvider();
+  if (provider === "stub-outside-test") {
+    console.error("FAIL: EMBEDDING_PROVIDER=stub is for tests only. It needs OPEN_BRAIN_TEST=1.");
+    process.exit(1);
+  }
   if (provider === null) {
     console.error("FAIL: EMBEDDING_PROVIDER has an unknown value. Use one of: openai, google, ollama, stub.");
     process.exit(1);

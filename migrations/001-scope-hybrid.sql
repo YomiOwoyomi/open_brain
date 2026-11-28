@@ -36,9 +36,6 @@ ALTER TABLE thoughts ADD COLUMN IF NOT EXISTS superseded_by UUID;
 -- reads the table in sequence, which is acceptable at this size.
 CREATE INDEX IF NOT EXISTS thoughts_content_tsv_idx ON thoughts USING gin (content_tsv);
 
--- Backfill: only rows with 768 values can come from nomic-embed-text. Other
--- rows (for example 1536 values from OpenAI) keep NULL, and the server counts
--- them as rows of a different model.
-UPDATE thoughts
-SET embedding_model = 'nomic-embed-text'
-WHERE embedding_model IS NULL AND vector_dims(embedding) = 768;
+-- No backfill here: the vector size does not name the model (Google and
+-- Ollama both make 768 values). npm run migrate labels the rows with no
+-- model with the model of the active provider (applyMigrations, src/migrate.ts).

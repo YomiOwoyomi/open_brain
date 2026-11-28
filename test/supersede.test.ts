@@ -6,7 +6,7 @@ import pg from "pg";
 import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
 import { connectTools, captureStderr, type ToolClient } from "./helpers/mcp.js";
 import { closePool, resolveDatabaseUrl } from "../src/db.js";
-import { PRIVATE, PUBLIC_CAPTURE, type DoorProfile } from "../src/tools.js";
+import { PRIVATE, PUBLIC_CAPTURE, RESULT_UNKNOWN_TEXT, type DoorProfile } from "../src/tools.js";
 
 const opts = dbTestOptions();
 const MISSING_ID = "00000000-0000-4000-8000-000000000000";
@@ -128,13 +128,16 @@ test("a supersede that loses a race gives OB_SUPERSEDE_CONFLICT and stores nothi
     const tools = await connectTools(PRIVATE);
     const pending = quietCall(tools, "capture_thought", { content: "Fact B", scope: "house", supersedes: oldId });
     // Wait until the capture waits for the lock, then invalidate the row and release the lock.
-    for (let i = 0; i < 100; i++) {
+    // If the capture never waits, the test fails here with a clear message, not later.
+    let seen = false;
+    for (let i = 0; i < 250 && !seen; i++) {
       const waiting = await sql<{ n: string }>(
-        "SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE thoughts%'",
+        "SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE thoughts%'",
       );
-      if (waiting[0].n !== "0") break;
-      await new Promise((r) => setTimeout(r, 20));
+      seen = waiting[0].n !== "0";
+      if (!seen) await new Promise((r) => setTimeout(r, 20));
     }
+    assert.ok(seen, "the capture never waited on the row lock");
     await blocker.query("UPDATE thoughts SET invalidated_at = now() WHERE id = $1", [oldId]);
     await blocker.query("COMMIT");
     const res = await pending;
@@ -188,6 +191,8 @@ test("a failed insert leaves the old row valid", opts, async () => {
     await withTools(PRIVATE, async (t) => {
       const res = await quietCall(t, "capture_thought", { content: "FAIL ME", scope: "house", supersedes: oldId });
       assert.equal(res.isError, true);
+      // 23514 is OB_INTERNAL: the text says that the result is unknown.
+      assert.ok(res.text.includes(RESULT_UNKNOWN_TEXT), res.text);
     });
   } finally {
     await sql("ALTER TABLE thoughts DROP CONSTRAINT IF EXISTS test_fail_insert");

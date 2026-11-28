@@ -193,6 +193,8 @@ Restart the client after changing the config.
 | `general` | Each other fact. A row from before the migration gets `general`. |
 | `all` | Search and list only: each scope. Use it only when the user asks across topics. |
 
+**CAUTION: Check your old rows before a later version opens the public door.** The public door (a later phase) can read `house` and `general`. Each row from before the migration gets `general`, so an old private or work note could show on the phone. Move such rows to `work` first.
+
 Limits: `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. The limit counts UTF-16 units, as JavaScript does.
 
 An error starts with a stable code, for example `OB_EMBEDDING_UNAVAILABLE`. See [docs/errors.md](docs/errors.md) for each code and its fix.
@@ -201,7 +203,7 @@ All tools return plain text so any model can interpret the results. `search_brai
 
 ## Embedding model
 
-By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions). If `EMBEDDING_PROVIDER=ollama` (or `OPENAI_API_KEY` is unset and `OLLAMA_HOST` is set), it uses **Ollama `nomic-embed-text`** (768 dimensions). If `EMBEDDING_PROVIDER=google` or `gemini`, it uses **Google Gemini text-embedding** (768 dimensions via `outputDimensionality`). Use the matching schema: [schema.sql](schema.sql) for OpenAI (1536 dims), [schema-ollama.sql](schema-ollama.sql) for Ollama or Google (768 dims). Do not change the embedding model without re-embedding existing rows. Each row records its model in `embedding_model`. The vector search uses only the rows of the active model; a row of another model (or with no model) is still in `list_recent`. `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. The value `stub` is for tests only.
+By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions). If `EMBEDDING_PROVIDER=ollama` (or `OPENAI_API_KEY` is unset and `OLLAMA_HOST` is set), it uses **Ollama `nomic-embed-text`** (768 dimensions). If `EMBEDDING_PROVIDER=google` or `gemini`, it uses **Google Gemini text-embedding** (768 dimensions via `outputDimensionality`). Use the matching schema: [schema.sql](schema.sql) for OpenAI (1536 dims), [schema-ollama.sql](schema-ollama.sql) for Ollama or Google (768 dims). Do not change the embedding model without re-embedding existing rows. Each row records its model in `embedding_model`. The vector search uses only the rows of the active model; a row of another model (or with no model) is still in `list_recent`. `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. The value `stub` is for tests only: it needs `OPEN_BRAIN_TEST=1`.
 
 ### Migrations
 
@@ -210,6 +212,9 @@ By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions)
 1. Make sure that `DATABASE_URL` in `.env` names the correct database.
 2. Run `npm run build`.
 3. Run `npm run migrate`. The output is `OK: applied migration 1` the first time, and `OK: the database is current` after that.
+4. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.
+
+Each run of `npm run migrate` gives a model to each row that has none, if the vector size of the row is the size of the active provider. It uses the model of the active provider (`EMBEDDING_PROVIDER`), so run it with the provider that made the old rows. A row of another vector size keeps no model.
 
 ## Project layout
 

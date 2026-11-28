@@ -42,10 +42,13 @@ const pg = (await import("pg")).default;
 
 let url;
 let schemaFile;
+let backfill;
 try {
   url = db.resolveDatabaseUrl();
   // OpenAI vectors have 1536 values (schema.sql); the other providers have 768.
   schemaFile = embeddings.resolveProvider() === "openai" ? "schema.sql" : "schema-ollama.sql";
+  // Rows with no model get the model of the active provider, if the vector size agrees.
+  backfill = { model: embeddings.getEmbeddingModelName(), dims: embeddings.getEmbeddingDims() };
 } catch (err) {
   fail(err.message);
 }
@@ -53,13 +56,14 @@ try {
 const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
 try {
   await client.connect();
-  const applied = await migrate.applyMigrations(client, schemaFile);
+  const { applied, labeled } = await migrate.applyMigrations(client, schemaFile, backfill);
   const version = await migrate.readSchemaVersion(client);
   if (applied.length === 0) {
     console.log(`OK: the database is current (schema version ${version}, ${schemaFile}).`);
   } else {
     console.log(`OK: applied migration ${applied.join(", ")} (schema version ${version}, ${schemaFile}).`);
   }
+  if (labeled > 0) console.log(`OK: ${labeled} row(s) with no model now have the model ${backfill.model}.`);
 } catch (err) {
   // The message only: a pg error detail can hold row content.
   fail(err.message);

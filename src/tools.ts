@@ -7,7 +7,7 @@
 // process and no port.
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { embed, getEmbeddingModelName } from "./embeddings.js";
+import { embed, getEmbeddingModelName, MAX_EMBED_INPUT } from "./embeddings.js";
 import { ObError, docsLink, type ErrorCode } from "./errors.js";
 import { partTokens, wordTokens } from "./search.js";
 import {
@@ -112,7 +112,7 @@ const OPERATION: Record<ToolName, string> = {
 };
 
 /** Error codes of node-postgres and of the OS that mean "the database can not be reached". */
-const DB_UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P03"]);
+const DB_UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P03"]);
 
 /**
  * Turn any error into an ObError. The message of the result has no
@@ -120,7 +120,7 @@ const DB_UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT",
  */
 export function classifyError(err: unknown): ObError {
   if (err instanceof ObError) return err;
-  const e = err as { code?: unknown; message?: unknown } | null;
+  const e = err as { code?: unknown; message?: unknown; constraint?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : "";
   const message = typeof e?.message === "string" ? e.message : String(err);
   // A Postgres class 08 code is a connection error.
@@ -131,17 +131,34 @@ export function classifyError(err: unknown): ObError {
   if (code === "42703") {
     return new ObError("OB_SCHEMA_OLD", "The database schema is older than the code.", "Run: npm run migrate");
   }
-  // The pg message is one line and names the constraint or the cause.
-  // err.detail (which can hold the row) is never read.
+  // A Postgres error (a 5-character SQLSTATE): the message can quote an input
+  // value (for example: invalid input syntax for type uuid, then the value),
+  // so only the code and the constraint name are kept. err.detail is never read.
+  // Each SQLSTATE has a digit; a 5-letter Node code such as EPERM has none.
+  if (/^(?=.*\d)[0-9A-Z]{5}$/.test(code)) {
+    const constraint = typeof e?.constraint === "string" ? ` (constraint ${e.constraint})` : "";
+    return new ObError("OB_INTERNAL", `Database error ${code}${constraint}.`);
+  }
+  // Another error (from this code or a library): its first line.
   return new ObError("OB_INTERNAL", message.split("\n")[0]);
 }
+
+/** The codes of a capture error that can come after the write started. */
+const RESULT_UNKNOWN_CODES: ReadonlySet<ErrorCode> = new Set(["OB_DB_UNAVAILABLE", "OB_INTERNAL"]);
+
+/** The text for such an error, in place of "Nothing was stored." */
+export const RESULT_UNKNOWN_TEXT = "The result is unknown. Run list_recent before you try again.";
 
 /** The text of a tool result for one error. */
 export function errorText(tool: ToolName, err: ObError, publicErrors: boolean): string {
   if (publicErrors) return PUBLIC_ERROR_TEXT;
   const parts = [`${err.code}: ${OPERATION[tool]} failed. ${err.message}`];
-  // A failed capture never stores a row: each insert runs in one statement or one transaction.
-  if (tool === "capture_thought") parts.push("Nothing was stored.");
+  // A capture runs in one statement or one transaction, so it stores all or
+  // nothing. But after a lost connection or a database error, the client can
+  // not know if the COMMIT happened, so the text says that the result is unknown.
+  if (tool === "capture_thought") {
+    parts.push(RESULT_UNKNOWN_CODES.has(err.code) ? RESULT_UNKNOWN_TEXT : "Nothing was stored.");
+  }
   if (err.next) parts.push(err.next);
   parts.push(docsLink(err.code));
   return parts.join(" ");
@@ -175,8 +192,11 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
   };
 }
 
-/** The maximum length of content and query. The embedders cut a text at 8192 characters. */
-export const MAX_TEXT = 8192;
+/** The maximum length of content and query: the length at which the embedders cut a text. */
+export const MAX_TEXT = MAX_EMBED_INPUT;
+
+/** The maximum value of list_recent days (10 years). A larger value overflows the date math in Postgres. */
+export const MAX_DAYS = 3650;
 
 /** The maximum length of the source value that the client sends. */
 export const MAX_SOURCE = 64;
@@ -248,7 +268,8 @@ function sourceField(p: DoorProfile) {
   const text = boundedText("source", MAX_SOURCE);
   const field =
     p.sourcePrefix === null
-      ? text.refine((v) => !/^public:/i.test(v.trim()), {
+      ? // Format characters (for example a zero-width space) are removed first, so they can not hide the prefix.
+        text.refine((v) => !/^public:/i.test(v.replace(/\p{Cf}/gu, "").trim()), {
           message: "source must not start with public: on this door (OB_VALIDATION)",
         })
       : text;
@@ -360,7 +381,7 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
           .object({
             query: boundedText("query", MAX_TEXT).describe("What to search for (by meaning)"),
             scope: readScope(p),
-            limit: z.number().min(1).max(50).optional().default(10),
+            limit: z.number().int().min(1).max(50).optional().default(10),
           })
           .strict(),
       },
@@ -371,6 +392,9 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
           queryVector = await embed(query);
         } catch (err) {
           const ob = classifyError(err);
+          // Only a failed or slow embedding call degrades the search. A configuration
+          // error (for example no API key) fails, so it does not stay hidden.
+          if (ob.code !== "OB_EMBEDDING_UNAVAILABLE") throw ob;
           console.error(`${ob.code}: search_brain is degraded (request ${ctx.requestId}): ${ob.message}`);
         }
         const degraded = queryVector === null;
@@ -402,8 +426,8 @@ export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: Re
         inputSchema: z
           .object({
             scope: readScope(p),
-            limit: z.number().min(1).max(100).optional().default(20),
-            days: z.number().min(1).optional().describe("Only show thoughts from the last N days"),
+            limit: z.number().int().min(1).max(100).optional().default(20),
+            days: z.number().int().min(1).max(MAX_DAYS).optional().describe("Only show thoughts from the last N days"),
           })
           .strict(),
       },

@@ -51,6 +51,8 @@ The server can not reach the database.
 
 Fix: make sure that Postgres runs and that `DATABASE_URL` is correct.
 
+For a capture, the result is unknown: the connection can break after the row was stored. Run `list_recent` before you try again, so that the fact is not stored two times.
+
 ## OB_SUPERSEDE_NOT_FOUND
 
 The `supersedes` id of a capture names no stored fact. Nothing was stored.
@@ -71,6 +73,8 @@ Fix: read the current fact first. Do not try again with the same id.
 
 ## OB_INTERNAL
 
-An error that has no other code. The message names the cause, for example the name of a database constraint.
+An error that has no other code. For a database error, the message has the SQLSTATE and the constraint name only, for example `Database error 23514 (constraint thoughts_scope_check).`. The database message is not shown, because it can quote an input value.
 
-Fix: read the server log (stderr) for the full line. If the cause is not clear, open an issue with the code and the message.
+Fix: look up the SQLSTATE in the Postgres documentation. If the cause is not clear, open an issue with the code and the message.
+
+For a capture, the result is unknown. Run `list_recent` before you try again.

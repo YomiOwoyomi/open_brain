@@ -189,6 +189,15 @@ function getPool(): Pool {
     pool.on("error", (err) => {
       console.error(`Database pool error: ${err.message}`);
     });
+    // A connection that is in use can fail too (for example, Postgres ends it
+    // during a query). The query gets the error, but the client can also emit
+    // an "error" event after it is released. With no listener, that event
+    // would stop the whole process, so each new connection gets one.
+    pool.on("connect", (client) => {
+      client.on("error", (err) => {
+        console.error(`Database connection error: ${err.message}`);
+      });
+    });
   }
   return pool;
 }
@@ -247,8 +256,29 @@ export async function insertThought(params: {
     if (params.supersedes) return await insertSuperseding(client, params, params.supersedes);
     return await insertRow(client, params);
   } finally {
-    client.release();
+    releaseClient(client);
   }
+}
+
+/**
+ * Connections whose ROLLBACK failed. Such a connection can still be inside an
+ * open or aborted transaction, so releaseClient() destroys it and the pool
+ * never gives it to the next caller.
+ */
+const brokenClients = new WeakSet<pg.PoolClient>();
+
+/** Roll back the transaction of the client. A failure marks the client as broken and is not thrown, so the real error stays. */
+async function rollback(client: pg.PoolClient): Promise<void> {
+  try {
+    await client.query("ROLLBACK");
+  } catch {
+    brokenClients.add(client);
+  }
+}
+
+/** Give the client back to the pool, or destroy it when its ROLLBACK failed. */
+function releaseClient(client: pg.PoolClient): void {
+  client.release(brokenClients.has(client));
 }
 
 /** The next step of a supersede error that a new id can fix. */
@@ -305,7 +335,7 @@ async function insertSuperseding(
     await client.query("COMMIT");
     return inserted;
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    await rollback(client);
     throw err;
   }
 }
@@ -347,7 +377,7 @@ export async function invalidateThought(id: string): Promise<number> {
     );
     return res.rowCount ?? 0;
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
@@ -427,7 +457,7 @@ export async function searchThoughts(params: SearchParams): Promise<ThoughtRow[]
         await client.query("COMMIT");
         vectorRows = res.rows;
       } catch (err) {
-        await client.query("ROLLBACK").catch(() => {});
+        await rollback(client);
         throw err;
       }
     }
@@ -466,7 +496,7 @@ export async function searchThoughts(params: SearchParams): Promise<ThoughtRow[]
     );
     return order.map((id) => byId.get(id)!);
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
@@ -500,7 +530,7 @@ export async function listRecentThoughts(
     );
     return res.rows.map(parseThoughtRow);
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
@@ -528,13 +558,14 @@ export async function getBrainStats(scopes: readonly string[]): Promise<{
       last_30_days: parseInt(row?.last_30 ?? "0", 10),
     };
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
 /**
  * The count of valid rows whose embedding_model is not the active model
  * (NULL counts as another model). The vector search does not see these rows.
+ * Task H1b prints this count in the start line of the server.
  */
 export async function countOtherModelRows(model: string): Promise<number> {
   const res = await getPool().query<{ n: string }>(

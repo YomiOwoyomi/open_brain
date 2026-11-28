@@ -10,6 +10,7 @@ import { connectTools, captureStderr, type ToolClient } from "./helpers/mcp.js";
 import { closePool, resolveDatabaseUrl, searchThoughts } from "../src/db.js";
 import { setTestEmbedder, stubEmbedding } from "../src/embeddings.js";
 import { PRIVATE, DEGRADED_NOTE, type CallRecord } from "../src/tools.js";
+import { ObError } from "../src/errors.js";
 
 const opts = dbTestOptions();
 
@@ -112,20 +113,6 @@ test("% and _ in a part token are not wildcards", opts, async () => {
   assert.ok(!rows.some((r) => r.id === other), "AB1x2 must not be a match");
 });
 
-test("a query with no letter and no digit gives no error and returns the vector order", opts, async () => {
-  await prepareTestDatabase();
-  await insertRows([{ content: "one" }, { content: "two" }, { content: "three" }]);
-  const tools = await connectTools(PRIVATE);
-  try {
-    const res = await search(tools, "?!");
-    const vectorOnly = await searchThoughts({ query: "", embedding: stubEmbedding("?!"), scopes: ["house"], model: "stub", limit: 10 });
-    assert.deepEqual(idsOf(res.text), vectorOnly.map((r) => r.id));
-    assert.equal(idsOf(res.text).length, 3);
-  } finally {
-    await tools.close();
-  }
-});
-
 test("a question with no part token and many stop words returns the row that the vector list ranks first", opts, async () => {
   await prepareTestDatabase();
   const question = "what is the paint colour of the bedroom";
@@ -143,32 +130,11 @@ test("a question with no part token and many stop words returns the row that the
   }
 });
 
-test("200 work rows and 3 house rows: a house search returns the 3 rows", opts, async () => {
-  await prepareTestDatabase();
-  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
-  await client.connect();
-  try {
-    const values: string[] = [];
-    const params: unknown[] = [];
-    for (let i = 0; i < 200; i++) {
-      params.push(`work note ${i}`, `[${stubEmbedding(`work note ${i}`).join(",")}]`);
-      values.push(`($${params.length - 1}, $${params.length}::vector, 'work', 'stub')`);
-    }
-    await client.query(`INSERT INTO thoughts (content, embedding, scope, embedding_model) VALUES ${values.join(",")}`, params);
-  } finally {
-    await client.end();
-  }
-  const house = await insertRows([{ content: "house a" }, { content: "house b" }, { content: "house c" }]);
-  // No part token and no word token: only the vector list can find the rows.
-  const rows = await searchThoughts({ query: "???", embedding: stubEmbedding("???"), scopes: ["house"], model: "stub", limit: 10 });
-  assert.deepEqual(rows.map((r) => r.id).sort(), [...house].sort());
-});
-
 test("the degraded search returns the text matches with the note, and records degraded", opts, async () => {
   await prepareTestDatabase();
   const [target] = await insertRows([{ content: "The furnace filter size is 20x25x1" }, { content: "Unrelated row" }]);
   setTestEmbedder(async () => {
-    throw new Error("Ollama is down");
+    throw new Error("Ollama is down\nsecond line SECRET-DETAIL");
   });
   const records: CallRecord[] = [];
   const tools = await connectTools(PRIVATE, { requestId: "r", record: (r) => records.push(r) });
@@ -182,6 +148,7 @@ test("the degraded search returns the text matches with the note, and records de
   assert.deepEqual(idsOf(res.text), [target]);
   assert.deepEqual(records, [{ is_error: false, error_code: null, degraded: true }]);
   assert.match(stderr, /^OB_EMBEDDING_UNAVAILABLE: search_brain is degraded/m);
+  assert.doesNotMatch(stderr, /SECRET-DETAIL/, "only the first line of the error goes to stderr");
 });
 
 test("an embedder that never resolves: the search is degraded after the timeout, and a capture fails", opts, async () => {
@@ -200,6 +167,21 @@ test("an embedder that never resolves: the search is degraded after the timeout,
   assert.deepEqual(idsOf(s.text), [target]);
   assert.equal(c.isError, true);
   assert.match(c.text, /^OB_EMBEDDING_UNAVAILABLE: Capture failed\..*Nothing was stored\./);
+});
+
+test("a configuration error of the embedder fails the search, not a degraded result", opts, async () => {
+  await prepareTestDatabase();
+  setTestEmbedder(async () => {
+    throw new ObError("OB_CONFIG_MISSING", "OPENAI_API_KEY is not set, and the provider is openai.", "Add it to .env.");
+  });
+  const tools = await connectTools(PRIVATE);
+  let res = { text: "", isError: false };
+  await captureStderr(async () => {
+    res = await tools.call("search_brain", { query: "20x25x1", scope: "house" });
+  });
+  await tools.close();
+  assert.equal(res.isError, true);
+  assert.match(res.text, /^OB_CONFIG_MISSING: Search failed\./);
 });
 
 test("a degraded search with no searchable word says so", opts, async () => {

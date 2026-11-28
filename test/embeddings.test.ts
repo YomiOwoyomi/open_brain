@@ -17,7 +17,7 @@ import { ObError } from "../src/errors.js";
 const savedEnv = { ...process.env };
 afterEach(() => {
   setTestEmbedder(null);
-  for (const k of ["EMBEDDING_PROVIDER", "OLLAMA_HOST", "OPENAI_API_KEY"]) {
+  for (const k of ["EMBEDDING_PROVIDER", "OLLAMA_HOST", "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"]) {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
@@ -36,7 +36,7 @@ test("the stub gives 768 values, the same vector for the same text, and not a ze
 });
 
 test("resolveProvider: known values, the gemini name, the old default, and the stub first", () => {
-  assert.equal(resolveProvider({ EMBEDDING_PROVIDER: "stub", OPENAI_API_KEY: "x" }), "stub");
+  assert.equal(resolveProvider({ EMBEDDING_PROVIDER: "stub", OPENAI_API_KEY: "x", OPEN_BRAIN_TEST: "1" }), "stub");
   assert.equal(resolveProvider({ EMBEDDING_PROVIDER: "Ollama" }), "ollama");
   assert.equal(resolveProvider({ EMBEDDING_PROVIDER: "gemini" }), "google");
   assert.equal(resolveProvider({ EMBEDDING_PROVIDER: "openai" }), "openai");
@@ -52,12 +52,19 @@ test("an unknown provider value gives OB_CONFIG_INVALID and does not print the v
   );
 });
 
+test("the stub provider is refused outside test mode", () => {
+  assert.throws(
+    () => resolveProvider({ EMBEDDING_PROVIDER: "stub" }),
+    (err: unknown) => err instanceof ObError && err.code === "OB_CONFIG_INVALID" && /tests only/.test(err.message),
+  );
+});
+
 test("the model name and the size follow the provider", () => {
-  assert.equal(getEmbeddingModelName({ EMBEDDING_PROVIDER: "stub" }), "stub");
+  assert.equal(getEmbeddingModelName({ EMBEDDING_PROVIDER: "stub", OPEN_BRAIN_TEST: "1" }), "stub");
   assert.equal(getEmbeddingModelName({ EMBEDDING_PROVIDER: "ollama" }), "nomic-embed-text");
   assert.equal(getEmbeddingModelName({ EMBEDDING_PROVIDER: "openai" }), "text-embedding-3-small");
   assert.equal(getEmbeddingDims({ EMBEDDING_PROVIDER: "openai" }), 1536);
-  assert.equal(getEmbeddingDims({ EMBEDDING_PROVIDER: "stub" }), 768);
+  assert.equal(getEmbeddingDims({ EMBEDDING_PROVIDER: "stub", OPEN_BRAIN_TEST: "1" }), 768);
 });
 
 test("embed with the stub provider returns the stub vector", async () => {
@@ -117,6 +124,27 @@ test("an Ollama that is down names OLLAMA_HOST in the next step", async () => {
     assert.match(err.next ?? "", /OLLAMA_HOST/);
     return true;
   });
+});
+
+test("an embedder error keeps only its first line, cut at 200 characters", async () => {
+  setTestEmbedder(async () => {
+    throw new Error(`${"x".repeat(300)}\nAuthorization: Bearer sk-SECRET`);
+  });
+  await assert.rejects(embed("q"), (err: unknown) => {
+    assert.ok(err instanceof ObError);
+    assert.doesNotMatch(err.message, /SECRET|Bearer/);
+    assert.ok(err.message.includes("x".repeat(200)));
+    assert.ok(!err.message.includes("x".repeat(201)));
+    assert.equal(err.next, "Check the embedding provider.");
+    return true;
+  });
+});
+
+test("google with no key gives OB_CONFIG_MISSING and names the variable", async () => {
+  process.env.EMBEDDING_PROVIDER = "google";
+  delete process.env.GOOGLE_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  await assert.rejects(embed("x"), (err: unknown) => err instanceof ObError && err.code === "OB_CONFIG_MISSING" && /GOOGLE_API_KEY/.test(err.message));
 });
 
 test("openai with no key gives OB_CONFIG_MISSING and names the variable", async () => {

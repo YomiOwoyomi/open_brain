@@ -12,6 +12,15 @@
 /** A part token needs a minimum of 3 characters, so a token such as "1" does not match almost each row. */
 export const MIN_PART_TOKEN = 3;
 
+/**
+ * The maximum count of part tokens and word tokens of one query. A long
+ * query could otherwise make thousands of tokens, and each part token runs a
+ * substring match on each row: a few such calls could hold all pool
+ * connections until the statement timeout.
+ */
+export const MAX_PART_TOKENS = 8;
+export const MAX_WORD_TOKENS = 16;
+
 /** The constant of reciprocal rank fusion. */
 export const RRF_K = 60;
 
@@ -55,21 +64,29 @@ function unique(values: string[]): string[] {
  * a minimum of 3 characters. (A number such as 2024 is a part token too;
  * Gap G5 of the plan accepts that.)
  *
+ * Only the MAX_PART_TOKENS longest tokens are kept (the longest token is the
+ * most specific). Equal lengths keep the order of the query.
+ *
  * Example: "What size is 20x25x1?" gives ["20x25x1"].
  */
 export function partTokens(query: string): string[] {
-  return unique(
+  const tokens = unique(
     query
       .split(/\s+/u)
       .map((piece) => piece.replace(NOT_LETTER_OR_DIGIT_AT_ENDS, ""))
       .filter((piece) => HAS_DIGIT.test(piece) && [...piece].length >= MIN_PART_TOKEN),
   );
+  if (tokens.length <= MAX_PART_TOKENS) return tokens;
+  // Array.prototype.sort is stable, so equal lengths keep their order.
+  return [...tokens].sort((a, b) => [...b].length - [...a].length).slice(0, MAX_PART_TOKENS);
 }
 
 /**
  * Word tokens: split the query on each character that is not a letter or a
  * digit, make the pieces lowercase, and remove the stop words. Each token has
  * only letters and digits, so it is safe in a tsquery with no escape.
+ *
+ * Only the first MAX_WORD_TOKENS tokens are kept.
  *
  * Example: "what is the paint colour of the bedroom" gives
  * ["paint", "colour", "bedroom"].
@@ -80,7 +97,7 @@ export function wordTokens(query: string): string[] {
       .toLowerCase()
       .split(/[^\p{L}\p{N}]+/u)
       .filter((w) => w.length > 0 && LETTER_OR_DIGIT.test(w) && !STOP_WORDS.has(w)),
-  );
+  ).slice(0, MAX_WORD_TOKENS);
 }
 
 /**

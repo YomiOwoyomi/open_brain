@@ -60,7 +60,7 @@ test("a second run gives no error and no change, and schema_migrations has versi
   await prepareTestDatabase();
   await withClient(async (c) => {
     const before = await schemaPicture(c);
-    assert.deepEqual(await applyMigrations(c), []);
+    assert.deepEqual(await applyMigrations(c), { applied: [], labeled: 0 });
     assert.equal(await schemaPicture(c), before);
     // The file itself is idempotent too: a run by hand changes nothing.
     await c.query(readFileSync(join(ROOT, "migrations", "001-scope-hybrid.sql"), "utf8"));
@@ -79,30 +79,52 @@ test("a row with scope = 'garden' is rejected by the CHECK", dbTestOptions(), as
   });
 });
 
-test("the migration on a database with rows sets scope, and sets embedding_model on 768-value rows only", dbTestOptions(), async () => {
+test("the migration on a database with rows sets scope, and labels rows with the model of the active provider", dbTestOptions(), async () => {
+  /** Make an old table with one row, migrate it with the backfill, and return the row. */
+  async function migrateOne(schemaFile: string, dims: number, backfill: { model: string; dims: number } | null) {
+    return withClient(async (c) => {
+      await dropAll(c);
+      await c.query(readFileSync(join(ROOT, schemaFile), "utf8"));
+      await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(dims)]);
+      const result = await applyMigrations(c, schemaFile, backfill);
+      assert.deepEqual(result.applied, [1]);
+      return { labeled: result.labeled, rows: (await c.query("SELECT scope, embedding_model FROM thoughts")).rows };
+    });
+  }
   try {
-    // 768 values: the Ollama schema.
-    await withClient(async (c) => {
-      await dropAll(c);
-      await c.query(readFileSync(join(ROOT, "schema-ollama.sql"), "utf8"));
-      await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(768)]);
-      assert.deepEqual(await applyMigrations(c), [1]);
-      const rows = (await c.query("SELECT scope, embedding_model FROM thoughts")).rows;
-      assert.deepEqual(rows, [{ scope: "general", embedding_model: "nomic-embed-text" }]);
-    });
-    // 1536 values: the OpenAI schema. The row keeps NULL (G9).
-    await withClient(async (c) => {
-      await dropAll(c);
-      await c.query(readFileSync(join(ROOT, "schema.sql"), "utf8"));
-      await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(1536)]);
-      assert.deepEqual(await applyMigrations(c, "schema.sql"), [1]);
-      const rows = (await c.query("SELECT scope, embedding_model FROM thoughts")).rows;
-      assert.deepEqual(rows, [{ scope: "general", embedding_model: null }]);
-    });
+    // Ollama and Google both make 768 values: each gets its own model, never a guess from the size.
+    const ollama = await migrateOne("schema-ollama.sql", 768, { model: "nomic-embed-text", dims: 768 });
+    assert.deepEqual(ollama, { labeled: 1, rows: [{ scope: "general", embedding_model: "nomic-embed-text" }] });
+    const google = await migrateOne("schema-ollama.sql", 768, { model: "gemini-embedding-001", dims: 768 });
+    assert.deepEqual(google.rows, [{ scope: "general", embedding_model: "gemini-embedding-001" }]);
+    // OpenAI: 1536 values get the OpenAI model.
+    const openai = await migrateOne("schema.sql", 1536, { model: "text-embedding-3-small", dims: 1536 });
+    assert.deepEqual(openai.rows, [{ scope: "general", embedding_model: "text-embedding-3-small" }]);
+    // A vector size that is not the size of the active model keeps NULL.
+    const other = await migrateOne("schema.sql", 1536, { model: "nomic-embed-text", dims: 768 });
+    assert.deepEqual(other, { labeled: 0, rows: [{ scope: "general", embedding_model: null }] });
+    // With no backfill (the test helper), no row gets a label.
+    const none = await migrateOne("schema-ollama.sql", 768, null);
+    assert.deepEqual(none.rows, [{ scope: "general", embedding_model: null }]);
   } finally {
     await withClient(dropAll);
     await prepareTestDatabase();
   }
+});
+
+test("a later run labels a row that an old process stored with no model, and keeps each label", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  await withClient(async (c) => {
+    await c.query("INSERT INTO thoughts (content, embedding, embedding_model) VALUES ('labeled', $1::vector, 'stub')", [vector(768)]);
+    await c.query("INSERT INTO thoughts (content, embedding) VALUES ('no label', $1::vector)", [vector(768)]);
+    const result = await applyMigrations(c, "schema-ollama.sql", { model: "nomic-embed-text", dims: 768 });
+    assert.deepEqual(result, { applied: [], labeled: 1 });
+    const rows = (await c.query("SELECT content, embedding_model FROM thoughts ORDER BY content")).rows;
+    assert.deepEqual(rows, [
+      { content: "labeled", embedding_model: "stub" },
+      { content: "no label", embedding_model: "nomic-embed-text" },
+    ]);
+  });
 });
 
 test("a database at version 0 gives OB_SCHEMA_OLD, and a current one passes", dbTestOptions(), async () => {

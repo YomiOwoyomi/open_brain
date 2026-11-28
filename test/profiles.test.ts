@@ -17,6 +17,7 @@ import {
   PUBLIC_READ,
   PUBLIC_CAPTURE,
   PUBLIC_ERROR_TEXT,
+  RESULT_UNKNOWN_TEXT,
   classifyError,
   errorText,
   type CallRecord,
@@ -217,14 +218,31 @@ test("classifyError maps connection errors, an old schema and other errors to co
 });
 
 test("errorText starts with the code, says Nothing was stored for a capture, and links the docs", () => {
-  const err = new ObError("OB_DB_UNAVAILABLE", "The database is not reachable.", "Check that Postgres runs.");
-  const capture = errorText("capture_thought", err, false);
+  const embedding = new ObError("OB_EMBEDDING_UNAVAILABLE", "The embedding call failed.", "Check Ollama.");
   assert.equal(
-    capture,
-    "OB_DB_UNAVAILABLE: Capture failed. The database is not reachable. Nothing was stored. Check that Postgres runs. See docs/errors.md#ob_db_unavailable",
+    errorText("capture_thought", embedding, false),
+    "OB_EMBEDDING_UNAVAILABLE: Capture failed. The embedding call failed. Nothing was stored. Check Ollama. See docs/errors.md#ob_embedding_unavailable",
   );
-  assert.doesNotMatch(errorText("search_brain", err, false), /Nothing was stored/);
-  assert.equal(errorText("capture_thought", err, true), PUBLIC_ERROR_TEXT);
+  assert.doesNotMatch(errorText("search_brain", embedding, false), /Nothing was stored/);
+  assert.equal(errorText("capture_thought", embedding, true), PUBLIC_ERROR_TEXT);
+});
+
+test("a capture error after the write can have started says that the result is unknown", () => {
+  for (const code of ["OB_DB_UNAVAILABLE", "OB_INTERNAL"] as const) {
+    const text = errorText("capture_thought", new ObError(code, "x."), false);
+    assert.ok(text.includes(RESULT_UNKNOWN_TEXT), text);
+    assert.doesNotMatch(text, /Nothing was stored/);
+  }
+});
+
+test("classifyError keeps only the SQLSTATE and the constraint of a Postgres error", () => {
+  const quoted = Object.assign(new Error('invalid input syntax for type bigint: "SECRET-VALUE"'), { code: "22P02" });
+  assert.equal(classifyError(quoted).message, "Database error 22P02.");
+  const check = Object.assign(new Error("new row violates check constraint"), { code: "23514", constraint: "thoughts_scope_check" });
+  assert.equal(classifyError(check).message, "Database error 23514 (constraint thoughts_scope_check).");
+  // A 5-letter Node code is not a SQLSTATE.
+  assert.equal(classifyError(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })).code, "OB_DB_UNAVAILABLE");
+  assert.equal(classifyError(Object.assign(new Error("not permitted"), { code: "EPERM" })).message, "not permitted");
 });
 
 test("docs/errors.md has one anchor for each code", () => {
