@@ -364,6 +364,37 @@ These items are later than the lists above, and they apply where an item above d
 - G18. Scanners find the tunnel at once (Phase 2). About ten seconds after the tunnel opened, automated scanners requested paths such as `/.env`, `/.git/config`, SSH key files and database backups. A Funnel host name is public through certificate logs. This confirms these Phase 2 rules: each path except `/mcp`, `/healthz` and the metadata route gives `404`; the sign-in runs before the body parser; the rate limits apply; a door with no sign-in never has data behind it; a test tunnel closes when the test ends.
 - G19. Claude Desktop chat (task H4, Phase 1). The README block for Claude Desktop chat with `mcp-remote` stays unverified until Phase 1 tests it with the private door. If it fails, the README states that Claude Desktop chat uses the public door through the cloud connector.
 
+### PR 2 result and notes for later tasks (review and Gate 2, 2026-11-28)
+
+PR 2 (`feat/scope-and-hybrid-search`) holds tasks P2a to P8. The code review (/review with 8 specialist reviewers and an adversarial reviewer, 2 fix passes), the test-analyst step and Gate 2 (solutions-architect code review: PASS WITH CHANGES, no Critical finding) are done. The owner approved each change below.
+
+These items are later than the lists above, and they apply where an item above disagrees.
+
+Changes to the plan in PR 2:
+
+- G9 is replaced. The migration file has no backfill, because the vector size does not name the model (Google and Ollama both make 768 values). Each run of `npm run migrate` gives the model of the active provider to each row with no model and the vector size of that provider. A row of another size keeps NULL.
+- The commit rule "each task stays one commit" has an exception in PR 2. The branch has one commit for each task, plus a test fix for P7, one commit for the review changes and one commit for the Gate 2 changes. Commits P7 and P8 do not pass alone (a P5 test broke at P7). The owner accepted the history as it is.
+- The file `src/errors.ts` is new. It holds the `OB_` codes, `ObError` and `classifyError()`, so the start code can use them with no import of the tool layer.
+- A search uses at most 8 part tokens (the longest) and 16 word tokens.
+- A capture error with `OB_DB_UNAVAILABLE` or `OB_INTERNAL` says "The result is unknown. Run list_recent before you try again." in place of "Nothing was stored.". A database error shows the SQLSTATE and the constraint name only. A configuration error makes `search_brain` fail; only `OB_EMBEDDING_UNAVAILABLE` gives a degraded search.
+- `EMBEDDING_PROVIDER=stub` needs `OPEN_BRAIN_TEST=1` in each mode, not only in the HTTP modes. `npm run migrate` needs an explicit `EMBEDDING_PROVIDER`.
+
+Notes for later tasks:
+
+- G20. No default arguments (tasks H1a and U2; done in PR 2). `registerTools(server, profile, ctx)` has no defaults. Each caller names a profile constant. H1a adds a test that `src/http.ts` passes `PRIVATE` or a `PUBLIC_*` profile, never `STDIO`.
+- G21. A log function in the request context (tasks H1a and H1c). `RequestContext` gets a log function. The error detail line and the degraded-search line of `src/tools.ts` go through it as JSON with `request_id`. Stdio keeps the plain stderr line.
+- G22. The public error text and an unknown result (tasks U2 and C1). On the public door, a capture error with `OB_DB_UNAVAILABLE` or `OB_INTERNAL` must not say "Nothing was stored.". The fixed public text tells the client to read the list before it tries again. `errorText` gets the request id as a parameter.
+- G23. The vector size at start (task H1b). The start check compares the size of the vector column with `getEmbeddingDims()` and fails with `OB_CONFIG_INVALID` on a difference. In `http` mode, `EMBEDDING_PROVIDER` must be set; the implicit OpenAI default applies to stdio only. (The rule for `npm run migrate` is done in PR 2.)
+- G24. Old rows before the public door (owner task before U2). The migration gives each old row `general`, and the public door can read `general`. Before Phase 2, count the `general` rows that are older than the `applied_at` of version 1 in `schema_migrations`, move each private note to `work`, and record the count. The owner's database starts empty, so the count is expected to be 0.
+- G25. No scope filter in two write functions (any later public write tool). `invalidateThought` and the read in the supersede transaction do not filter by scope. If a public profile ever gets `invalidate_thought` or `supersedes`, these functions take the scope list of the door first. Keep the profile tests that assert both public profiles have `allowSupersede: false` and no `invalidate_thought`.
+- G26. The pool queue (task H1a). The pool has 5 connections, and `connectionTimeoutMillis` (5 seconds) also limits the wait for a free connection. A wait in the queue shows as `OB_DB_UNAVAILABLE`. Size the pool for the test with 10 parallel calls, or give a queue wait its own case.
+- G27. The image and the migrate script (task H2). `scripts/migrate.mjs` imports `dist/`. The image must build before `npm run migrate`, and it must keep `migrations/`, `schema.sql` and `schema-ollama.sql` one folder above `dist/`.
+- G28. Start errors (task H1b). The start code uses `classifyError()` from `src/errors.ts`. The SQLSTATEs 42P01 and 42704 give `OB_SCHEMA_OLD`, and 53300 and 57014 give `OB_DB_UNAVAILABLE` (done in PR 2). `checkSchemaVersion()` and `countOtherModelRows()` have no caller yet; H1b calls both at start.
+- G29. The deploy runbook (task H4). `npm run migrate` stops after a 10-second lock wait. The runbook says to stop an old server process first, to restart each MCP client after the migration, and that a migrate run labels the rows that an old process stored with no model.
+- G30. The full-text index (later, at a larger size). The text list joins the substring match and the full-text match with OR, so Postgres reads the table in sequence and does not use the GIN index. At a larger size, split the text list into two queries and merge them in code.
+- G31. Numbers inside longer numbers (later). A part token matches inside a longer string, so `100` also matches `1000`, and each substring match goes before each vector match. A year in a question can push better results down. The owner deferred a match at token boundaries.
+- G32. Validation errors on the public door (task H1c). A validation error comes from the SDK before the wrapper runs. On the public door it shows the SDK text, not "Error: the request failed.", and `ctx.record` gets no call. H1c decides whether this is acceptable, records `is_error: true` for such a call (as the request-log item says), and adds a test.
+
 ## Review record
 
 ### Phase 1: CEO review (mode: SELECTIVE EXPANSION, via /autoplan)
