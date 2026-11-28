@@ -252,7 +252,6 @@ export async function insertThought(params: {
 }): Promise<ThoughtRow> {
   const client = await getPool().connect();
   try {
-    pgvector.registerTypes(client);
     if (params.supersedes) return await insertSuperseding(client, params, params.supersedes);
     return await insertRow(client, params);
   } finally {

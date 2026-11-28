@@ -28,6 +28,14 @@ if (process.env.OPEN_BRAIN_TEST === "1") {
   fail("OPEN_BRAIN_TEST=1 is set in .env. Remove it: it is for a test shell only.");
 }
 
+// The provider selects the vector size of a new table (1536 for openai, 768
+// for the others). With no value, the old default could make a 1536-value
+// table on an Ollama server, and each capture would then fail. So migrate
+// needs an explicit value (Gate 2 item G23).
+if (!process.env.EMBEDDING_PROVIDER?.trim()) {
+  fail("EMBEDDING_PROVIDER is not set. Set it in .env (openai, google or ollama), then run npm run migrate again.");
+}
+
 // The compiled code is in dist/. Give a clear step when it is missing.
 let migrate, db, embeddings;
 try {

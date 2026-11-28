@@ -12,7 +12,7 @@ Each release has one entry. The newest entry is first.
 - `EMBEDDING_PROVIDER=stub` needs `OPEN_BRAIN_TEST=1`.
 - `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. Before, an unknown value used OpenAI with no message.
 - The server needs Node.js 22 or later (`engines >=22`).
-- The database needs migration 1. Run `npm run build`, then `npm run migrate`.
+- The database needs migration 1. Run `npm run build`, then `npm run migrate`. `npm run migrate` needs `EMBEDDING_PROVIDER` in `.env`.
 
 What to do after the update:
 
@@ -42,3 +42,4 @@ What to do after the update:
 
 - A database connection that ends during a query (for example, when Postgres restarts) no longer stops the server process.
 - A connection whose ROLLBACK failed is closed, not given back to the pool.
+- A capture on a database with no `vector` type gives `OB_SCHEMA_OLD`; before, it could stop the server process.

@@ -2,7 +2,7 @@
 import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { registerTools } from "./tools.js";
+import { registerTools, STDIO, NOOP_CONTEXT } from "./tools.js";
 
 const server = new McpServer({
   name: "open-brain",
@@ -10,7 +10,7 @@ const server = new McpServer({
 });
 
 // The tools are in src/tools.ts, so the tests can use them without this file.
-registerTools(server);
+registerTools(server, STDIO, NOOP_CONTEXT);
 
 async function main() {
   const transport = new StdioServerTransport();

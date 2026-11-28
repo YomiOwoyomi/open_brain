@@ -24,7 +24,7 @@ Fix: use one of the values that `.env.example` lists for the variable.
 
 ## OB_SCHEMA_OLD
 
-The database schema is older than the code. For example, the `scope` column does not exist, or the `schema_migrations` table has a lower version than the code needs.
+The database schema is older than the code. For example, the `thoughts` table, the `vector` type or the `scope` column does not exist, or the `schema_migrations` table has a lower version than the code needs.
 
 Fix: run `npm run migrate`. The command is safe to run again: it applies only the migrations that are not recorded.
 

@@ -207,9 +207,9 @@ By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions)
 
 ### Migrations
 
-`npm run migrate` applies the schema file of the provider and each file in `migrations/` that the table `schema_migrations` does not record. It is safe to run again. Run `npm run build` first, because the script uses `dist/`.
+`npm run migrate` applies the schema file of the provider and each file in `migrations/` that the table `schema_migrations` does not record. It is safe to run again. Run `npm run build` first, because the script uses `dist/`. If an old server process holds a lock on the table, the run stops after 10 seconds: stop the old process, then run it again.
 
-1. Make sure that `DATABASE_URL` in `.env` names the correct database.
+1. Make sure that `DATABASE_URL` in `.env` names the correct database, and that `EMBEDDING_PROVIDER` is set (`openai`, `google` or `ollama`). The command refuses to run with no provider, because the provider selects the vector size of a new table.
 2. Run `npm run build`.
 3. Run `npm run migrate`. The output is `OK: applied migration 1` the first time, and `OK: the database is current` after that.
 4. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.

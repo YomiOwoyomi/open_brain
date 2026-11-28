@@ -8,7 +8,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { embed, getEmbeddingModelName, MAX_EMBED_INPUT } from "./embeddings.js";
-import { ObError, docsLink, type ErrorCode } from "./errors.js";
+import { ObError, classifyError, docsLink, type ErrorCode } from "./errors.js";
 import { partTokens, wordTokens } from "./search.js";
 import {
   insertThought,
@@ -111,37 +111,9 @@ const OPERATION: Record<ToolName, string> = {
   brain_stats: "Stats",
 };
 
-/** Error codes of node-postgres and of the OS that mean "the database can not be reached". */
-const DB_UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P03"]);
-
-/**
- * Turn any error into an ObError. The message of the result has no
- * `detail`, no query parameter and no row content (redaction rule).
- */
-export function classifyError(err: unknown): ObError {
-  if (err instanceof ObError) return err;
-  const e = err as { code?: unknown; message?: unknown; constraint?: unknown } | null;
-  const code = typeof e?.code === "string" ? e.code : "";
-  const message = typeof e?.message === "string" ? e.message : String(err);
-  // A Postgres class 08 code is a connection error.
-  if (DB_UNAVAILABLE_CODES.has(code) || code.startsWith("08") || /timeout exceeded when trying to connect/i.test(message)) {
-    return new ObError("OB_DB_UNAVAILABLE", "The database is not reachable.", "Check that Postgres runs and that DATABASE_URL is correct.");
-  }
-  // 42703 = undefined column: the database is older than the code.
-  if (code === "42703") {
-    return new ObError("OB_SCHEMA_OLD", "The database schema is older than the code.", "Run: npm run migrate");
-  }
-  // A Postgres error (a 5-character SQLSTATE): the message can quote an input
-  // value (for example: invalid input syntax for type uuid, then the value),
-  // so only the code and the constraint name are kept. err.detail is never read.
-  // Each SQLSTATE has a digit; a 5-letter Node code such as EPERM has none.
-  if (/^(?=.*\d)[0-9A-Z]{5}$/.test(code)) {
-    const constraint = typeof e?.constraint === "string" ? ` (constraint ${e.constraint})` : "";
-    return new ObError("OB_INTERNAL", `Database error ${code}${constraint}.`);
-  }
-  // Another error (from this code or a library): its first line.
-  return new ObError("OB_INTERNAL", message.split("\n")[0]);
-}
+// classifyError() is in src/errors.ts, so the start code (a later task) can
+// use it with no import of the tool layer. Tests import it from here too.
+export { classifyError };
 
 /** The codes of a capture error that can come after the write started. */
 const RESULT_UNKNOWN_CODES: ReadonlySet<ErrorCode> = new Set(["OB_DB_UNAVAILABLE", "OB_INTERNAL"]);
@@ -238,7 +210,11 @@ function boundedText(field: string, max: number) {
           return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${max} (OB_VALIDATION)` };
         }
         if (issue.code === "too_small") return { message: `${field} is empty. Give at least 1 character (OB_VALIDATION)` };
-        if (issue.code === "invalid_type") return { message: `${field} is required and must be text (OB_VALIDATION)` };
+        if (issue.code === "invalid_type") {
+          // ctx.data is undefined for a missing field, and another type for a wrong value.
+          const what = ctx.data === undefined ? "is required" : "must be text";
+          return { message: `${field} ${what} (OB_VALIDATION)` };
+        }
         return { message: ctx.defaultError };
       },
     })
@@ -291,8 +267,12 @@ function scopesFor(p: DoorProfile, scope: string): readonly string[] {
   return scope === "all" ? p.allowedScopes : [scope];
 }
 
-/** Add the tools of one profile to the server. */
-export function registerTools(server: McpServer, p: DoorProfile = STDIO, ctx: RequestContext = NOOP_CONTEXT): void {
+/**
+ * Add the tools of one profile to the server. The profile and ctx have no
+ * default (Gate 2 item G20): a caller that forgot them would get all 5 tools,
+ * each scope and the full error text, so each caller must name a profile.
+ */
+export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestContext): void {
   const has = (t: ToolName) => p.tools.includes(t);
 
   // capture_thought: add a thought (content, scope, optional source); embed and store in Postgres

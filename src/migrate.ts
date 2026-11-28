@@ -81,6 +81,9 @@ export async function applyMigrations(
   await client.query("BEGIN");
   try {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('open_brain_migrate'))");
+    // After the migrate lock: a table lock that an old server process holds
+    // (for example a long transaction) stops the run after 10 seconds, not never.
+    await client.query("SET LOCAL lock_timeout = '10s'");
     // The base schema is idempotent (CREATE ... IF NOT EXISTS).
     await client.query(readFileSync(join(ROOT, schemaFile), "utf8"));
     await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
