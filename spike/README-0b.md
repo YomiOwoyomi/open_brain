@@ -54,12 +54,29 @@ Write the three values in a private note outside the repository: `<authkit-domai
 
 Do these steps on the home server:
 
-1. Go to the spike folder from Phase 0a, and get the new code:
+1. Get the spike code. The fork is public, so no sign-in is needed. If git is not installed, install it first (for example `sudo apt install git`).
+   - If the folder `~/open_brain-spike` from Phase 0a does not exist, clone the spike branch into it:
+     ```bash
+     git clone --branch spike/phase-0-reach https://github.com/YomiOwoyomi/open_brain.git ~/open_brain-spike
+     cd ~/open_brain-spike
+     ```
+   - If the folder exists, go into it, select the spike branch, and get the new commits:
+     ```bash
+     cd ~/open_brain-spike
+     git fetch origin
+     git switch spike/phase-0-reach
+     git pull --ff-only origin spike/phase-0-reach
+     ```
+     If `git pull` stops because of local changes, remove them with `git reset --hard origin/spike/phase-0-reach` (this folder holds no work of yours), then run the `git pull` command again.
+   - Make sure that you have the S0b code. The output shows `spike/auth-server.ts`:
+     ```bash
+     git log --oneline -1
+     ls spike
+     ```
+2. If you use Node (not Docker), check the version (22 or later), then install the packages again, because S0b adds new packages:
    ```bash
-   cd ~/open_brain-spike
-   git pull
+   node --version
    ```
-2. If you use Node (not Docker), install the packages:
    ```bash
    npm ci
    ```
