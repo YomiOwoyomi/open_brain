@@ -2,6 +2,8 @@
 
 This folder is throwaway code on the branch `spike/phase-0-reach`. The branch never merges into `main`.
 
+This file is for Phase 0a (reach). For Phase 0b (sign-in), see [README-0b.md](README-0b.md).
+
 The spike answers four questions before the door code is written:
 
 1. Can the Claude connector (Claude web and the phone app) reach a server on the home server through Tailscale Funnel?
