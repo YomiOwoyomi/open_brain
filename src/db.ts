@@ -1,6 +1,9 @@
 import pg from "pg";
 import pgvector from "pgvector/pg";
 import type { Pool } from "pg";
+import { ObError } from "./errors.js";
+import { REQUIRED_SCHEMA_VERSION, readSchemaVersion } from "./migrate.js";
+import { candidateCount, escapeLike, fuseResults, partTokens, toTsQuery, wordTokens } from "./search.js";
 
 export interface ThoughtRow {
   id: string;
@@ -11,8 +14,13 @@ export interface ThoughtRow {
   type: string | null;
   action_items: string[];
   source: string | null;
+  /** house, work or general. */
+  scope: string;
   created_at: Date;
 }
+
+/** The columns that each read returns, in the form that parseThoughtRow() reads. */
+const ROW_COLUMNS = "id, content, embedding::text, people, topics, type, action_items, source, scope, created_at";
 
 let pool: Pool | null = null;
 /** The URL that the current pool uses. getPool() compares it with each call. */
@@ -181,6 +189,15 @@ function getPool(): Pool {
     pool.on("error", (err) => {
       console.error(`Database pool error: ${err.message}`);
     });
+    // A connection that is in use can fail too (for example, Postgres ends it
+    // during a query). The query gets the error, but the client can also emit
+    // an "error" event after it is released. With no listener, that event
+    // would stop the whole process, so each new connection gets one.
+    pool.on("connect", (client) => {
+      client.on("error", (err) => {
+        console.error(`Database connection error: ${err.message}`);
+      });
+    });
   }
   return pool;
 }
@@ -198,6 +215,24 @@ export async function closePool(): Promise<void> {
   }
 }
 
+/**
+ * Check that the database has the schema version that the code needs.
+ * Throws OB_SCHEMA_OLD when the version is lower (for example, a database
+ * that has no schema_migrations table is version 0). The HTTP doors call it
+ * at start; a later task adds that call.
+ */
+export async function checkSchemaVersion(): Promise<number> {
+  const version = await readSchemaVersion(getPool());
+  if (version < REQUIRED_SCHEMA_VERSION) {
+    throw new ObError(
+      "OB_SCHEMA_OLD",
+      `The database is at schema version ${version}, and the code needs version ${REQUIRED_SCHEMA_VERSION} (for example, the scope column).`,
+      "Run: npm run migrate",
+    );
+  }
+  return version;
+}
+
 export async function insertThought(params: {
   content: string;
   embedding: number[];
@@ -206,31 +241,126 @@ export async function insertThought(params: {
   type?: string | null;
   action_items?: string[];
   source?: string | null;
+  scope: string;
+  /** The model that made the embedding (getEmbeddingModelName()). */
+  embedding_model: string;
+  /**
+   * The id of a valid fact that the new fact replaces, or null. The read,
+   * the insert and the invalidation of the old row run in one transaction.
+   */
+  supersedes?: string | null;
 }): Promise<ThoughtRow> {
   const client = await getPool().connect();
   try {
-    pgvector.registerTypes(client);
-    const embeddingSql = pgvector.toSql(params.embedding);
-    const res = await client.query<ThoughtRow>(
-      `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source)
-       VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7)
-       RETURNING id, content, embedding::text, people, topics, type, action_items, source, created_at`,
-      [
-        params.content,
-        embeddingSql,
-        params.people ?? [],
-        params.topics ?? [],
-        params.type ?? null,
-        params.action_items ?? [],
-        params.source ?? null,
-      ]
-    );
-    const row = res.rows[0];
-    if (!row) throw new Error("Insert failed");
-    return parseThoughtRow(row as unknown as Record<string, unknown>);
+    if (params.supersedes) return await insertSuperseding(client, params, params.supersedes);
+    return await insertRow(client, params);
   } finally {
-    client.release();
+    releaseClient(client);
   }
+}
+
+/**
+ * Connections whose ROLLBACK failed. Such a connection can still be inside an
+ * open or aborted transaction, so releaseClient() destroys it and the pool
+ * never gives it to the next caller.
+ */
+const brokenClients = new WeakSet<pg.PoolClient>();
+
+/** Roll back the transaction of the client. A failure marks the client as broken and is not thrown, so the real error stays. */
+async function rollback(client: pg.PoolClient): Promise<void> {
+  try {
+    await client.query("ROLLBACK");
+  } catch {
+    brokenClients.add(client);
+  }
+}
+
+/** Give the client back to the pool, or destroy it when its ROLLBACK failed. */
+function releaseClient(client: pg.PoolClient): void {
+  client.release(brokenClients.has(client));
+}
+
+/** The next step of a supersede error that a new id can fix. */
+const SUPERSEDE_NEXT = "Run search_brain to find the current fact, then try again with its id.";
+
+/**
+ * Insert a fact that replaces the fact `oldId`, in one transaction:
+ *   1. Read the old row. No row gives OB_SUPERSEDE_NOT_FOUND. An invalid row
+ *      gives OB_SUPERSEDE_INVALID. Another scope gives OB_VALIDATION.
+ *   2. Insert the new row.
+ *   3. Invalidate the old row with a guarded UPDATE (WHERE invalidated_at
+ *      IS NULL). 0 rows means that a parallel capture replaced it first:
+ *      OB_SUPERSEDE_CONFLICT.
+ * Each error rolls back, so nothing is stored and the old row stays as it was.
+ * The read takes no row lock: with a lock, the second of two parallel
+ * captures would wait and then get OB_SUPERSEDE_INVALID, not the conflict.
+ */
+async function insertSuperseding(
+  client: pg.PoolClient,
+  params: Parameters<typeof insertThought>[0],
+  oldId: string
+): Promise<ThoughtRow> {
+  await client.query("BEGIN");
+  try {
+    const old = await client.query<{ scope: string; invalidated_at: Date | null; superseded_by: string | null }>(
+      "SELECT scope, invalidated_at, superseded_by FROM thoughts WHERE id = $1::uuid",
+      [oldId]
+    );
+    const row = old.rows[0];
+    if (!row) {
+      throw new ObError("OB_SUPERSEDE_NOT_FOUND", `The fact ${oldId} to replace was not found.`, SUPERSEDE_NEXT);
+    }
+    if (row.invalidated_at) {
+      const by = row.superseded_by ? `, replaced by ${row.superseded_by}` : "";
+      throw new ObError("OB_SUPERSEDE_INVALID", `The fact ${oldId} to replace is already invalid${by}.`, SUPERSEDE_NEXT);
+    }
+    if (row.scope !== params.scope) {
+      throw new ObError(
+        "OB_VALIDATION",
+        `The new fact has scope ${params.scope}, and the fact ${oldId} has scope ${row.scope}. A fact can replace only a fact of the same scope.`,
+        `Capture it again with scope ${row.scope}.`
+      );
+    }
+    const inserted = await insertRow(client, params);
+    const upd = await client.query(
+      `UPDATE thoughts
+         SET invalidated_at = now(), updated_at = now(), superseded_by = $2::uuid
+       WHERE id = $1::uuid AND invalidated_at IS NULL`,
+      [oldId, inserted.id]
+    );
+    if ((upd.rowCount ?? 0) === 0) {
+      throw new ObError("OB_SUPERSEDE_CONFLICT", `Another capture replaced the fact ${oldId}; read it first.`);
+    }
+    await client.query("COMMIT");
+    return inserted;
+  } catch (err) {
+    await rollback(client);
+    throw err;
+  }
+}
+
+/** Insert one row with the given client. */
+async function insertRow(client: pg.PoolClient, params: Parameters<typeof insertThought>[0]): Promise<ThoughtRow> {
+  const embeddingSql = pgvector.toSql(params.embedding);
+  const res = await client.query<ThoughtRow>(
+    `INSERT INTO thoughts (content, embedding, people, topics, type, action_items, source, scope, embedding_model)
+     VALUES ($1, $2::vector, $3::text[], $4::text[], $5, $6::text[], $7, $8, $9)
+     RETURNING ${ROW_COLUMNS}`,
+    [
+      params.content,
+      embeddingSql,
+      params.people ?? [],
+      params.topics ?? [],
+      params.type ?? null,
+      params.action_items ?? [],
+      params.source ?? null,
+      params.scope,
+      params.embedding_model,
+    ]
+  );
+  const row = res.rows[0];
+  if (!row) throw new Error("Insert failed");
+  return parseThoughtRow(row as unknown as Record<string, unknown>);
 }
 
 // Soft-delete a thought by id: mark it invalidated so it stops appearing in reads.
@@ -246,7 +376,7 @@ export async function invalidateThought(id: string): Promise<number> {
     );
     return res.rowCount ?? 0;
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
@@ -264,6 +394,7 @@ function parseThoughtRow(row: Record<string, unknown>): ThoughtRow {
     type: (row.type as string | null) ?? null,
     action_items: (row.action_items as string[]) ?? [],
     source: (row.source as string | null) ?? null,
+    scope: row.scope as string,
     created_at: new Date(row.created_at as string),
   };
 }
@@ -275,28 +406,102 @@ function parsePgVector(s: string): number[] {
   return trimmed.split(",").map((n) => parseFloat(n.trim()));
 }
 
-export async function searchThoughts(
-  queryEmbedding: number[],
-  limit: number = 10
-): Promise<ThoughtRow[]> {
+/** The input of one hybrid search. */
+export interface SearchParams {
+  /** The query text, for the part tokens and the word tokens. */
+  query: string;
+  /** The query embedding, or null for a degraded search (text list only). */
+  embedding: number[] | null;
+  /** The scopes to search. */
+  scopes: readonly string[];
+  /** The active embedding model. The vector list uses only its rows. */
+  model: string;
+  /** The count of rows to return. */
+  limit: number;
+}
+
+/**
+ * Hybrid search: one vector list and one text list, merged with reciprocal
+ * rank fusion (see src/search.ts). Each list has max(20, limit) rows.
+ *
+ * - Vector list: the rows of the active model with the smallest cosine
+ *   distance. The query runs with index scans off, so Postgres applies the
+ *   scope filter before the limit. (The HNSW index filters after its scan
+ *   and can return too few rows for a small scope.)
+ * - Text list: the rows whose content contains a part token (ILIKE, with
+ *   % and _ escaped), or that match a word token in the full-text index.
+ *   Substring matches come first (the longest part token, then the newest
+ *   row), then the full-text matches by ts_rank. Rows of each model count.
+ */
+export async function searchThoughts(params: SearchParams): Promise<ThoughtRow[]> {
+  const n = candidateCount(params.limit);
+  const parts = partTokens(params.query);
+  const tsQuery = toTsQuery(wordTokens(params.query));
   const client = await getPool().connect();
   try {
-    const embeddingSql = pgvector.toSql(queryEmbedding);
-    const res = await client.query<Record<string, unknown>>(
-      `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
-       FROM thoughts
-       WHERE invalidated_at IS NULL
-       ORDER BY embedding <=> $1::vector
-       LIMIT $2`,
-      [embeddingSql, limit]
+    let vectorRows: Record<string, unknown>[] = [];
+    if (params.embedding) {
+      await client.query("BEGIN");
+      try {
+        // SET LOCAL ends with the transaction, so the pool connection is not changed.
+        await client.query("SET LOCAL enable_indexscan = off");
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT ${ROW_COLUMNS}
+           FROM thoughts
+           WHERE invalidated_at IS NULL AND scope = ANY($2::text[]) AND embedding_model = $3
+           ORDER BY embedding <=> $1::vector
+           LIMIT $4`,
+          [pgvector.toSql(params.embedding), params.scopes, params.model, n]
+        );
+        await client.query("COMMIT");
+        vectorRows = res.rows;
+      } catch (err) {
+        await rollback(client);
+        throw err;
+      }
+    }
+
+    let textRows: Record<string, unknown>[] = [];
+    if (parts.length > 0 || tsQuery !== null) {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT ${ROW_COLUMNS}, m.sub_len
+         FROM thoughts t
+         LEFT JOIN LATERAL (
+           SELECT max(char_length(p.tok)) AS sub_len
+           FROM unnest($2::text[], $3::text[]) AS p(tok, pat)
+           WHERE t.content ILIKE '%' || p.pat || '%' ESCAPE '\\'
+         ) m ON true
+         WHERE t.invalidated_at IS NULL AND t.scope = ANY($1::text[])
+           AND (m.sub_len IS NOT NULL
+                OR ($4::text IS NOT NULL AND t.content_tsv @@ to_tsquery('simple', $4::text)))
+         ORDER BY (m.sub_len IS NOT NULL) DESC,
+                  m.sub_len DESC NULLS LAST,
+                  CASE WHEN m.sub_len IS NOT NULL THEN t.created_at END DESC,
+                  CASE WHEN $4::text IS NOT NULL THEN ts_rank(t.content_tsv, to_tsquery('simple', $4::text)) ELSE 0 END DESC,
+                  t.created_at DESC
+         LIMIT $5`,
+        [params.scopes, parts, parts.map(escapeLike), tsQuery, n]
+      );
+      textRows = res.rows;
+    }
+
+    // Merge the two lists by id.
+    const byId = new Map<string, ThoughtRow>();
+    for (const r of [...vectorRows, ...textRows]) byId.set(r.id as string, parseThoughtRow(r));
+    const order = fuseResults(
+      vectorRows.map((r) => r.id as string),
+      textRows.map((r) => ({ id: r.id as string, substring: r.sub_len != null })),
+      params.limit
     );
-    return res.rows.map(parseThoughtRow);
+    return order.map((id) => byId.get(id)!);
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
+/** The newest rows of the given scopes, optionally only of the last `days` days. */
 export async function listRecentThoughts(
+  scopes: readonly string[],
   limit: number = 20,
   days?: number
 ): Promise<ThoughtRow[]> {
@@ -304,30 +509,32 @@ export async function listRecentThoughts(
   try {
     if (days != null) {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
+        `SELECT ${ROW_COLUMNS}
          FROM thoughts
-         WHERE invalidated_at IS NULL AND created_at >= now() - ($2::text || ' days')::interval
+         WHERE invalidated_at IS NULL AND scope = ANY($3::text[])
+           AND created_at >= now() - ($2::text || ' days')::interval
          ORDER BY created_at DESC
          LIMIT $1`,
-        [limit, days]
+        [limit, days, scopes]
       );
       return res.rows.map(parseThoughtRow);
     }
     const res = await client.query<Record<string, unknown>>(
-      `SELECT id, content, embedding::text, people, topics, type, action_items, source, created_at
+      `SELECT ${ROW_COLUMNS}
        FROM thoughts
-       WHERE invalidated_at IS NULL
+       WHERE invalidated_at IS NULL AND scope = ANY($2::text[])
        ORDER BY created_at DESC
        LIMIT $1`,
-      [limit]
+      [limit, scopes]
     );
     return res.rows.map(parseThoughtRow);
   } finally {
-    client.release();
+    releaseClient(client);
   }
 }
 
-export async function getBrainStats(): Promise<{
+/** Counts of the valid rows of the given scopes (the scope list of the door). */
+export async function getBrainStats(scopes: readonly string[]): Promise<{
   total: number;
   last_7_days: number;
   last_30_days: number;
@@ -340,7 +547,8 @@ export async function getBrainStats(): Promise<{
          count(*) FILTER (WHERE created_at >= now() - interval '7 days')::text AS last_7,
          count(*) FILTER (WHERE created_at >= now() - interval '30 days')::text AS last_30
        FROM thoughts
-       WHERE invalidated_at IS NULL`
+       WHERE invalidated_at IS NULL AND scope = ANY($1::text[])`,
+      [scopes]
     );
     const row = res.rows[0];
     return {
@@ -349,8 +557,21 @@ export async function getBrainStats(): Promise<{
       last_30_days: parseInt(row?.last_30 ?? "0", 10),
     };
   } finally {
-    client.release();
+    releaseClient(client);
   }
+}
+
+/**
+ * The count of valid rows whose embedding_model is not the active model
+ * (NULL counts as another model). The vector search does not see these rows.
+ * Task H1b prints this count in the start line of the server.
+ */
+export async function countOtherModelRows(model: string): Promise<number> {
+  const res = await getPool().query<{ n: string }>(
+    "SELECT count(*)::text AS n FROM thoughts WHERE invalidated_at IS NULL AND embedding_model IS DISTINCT FROM $1",
+    [model]
+  );
+  return parseInt(res.rows[0]?.n ?? "0", 10);
 }
 
 export function formatThoughtForOutput(t: ThoughtRow): string {
@@ -360,5 +581,5 @@ export function formatThoughtForOutput(t: ThoughtRow): string {
   if (t.type) meta.push(`Type: ${t.type}`);
   if (t.action_items?.length) meta.push(`Action items: ${t.action_items.join("; ")}`);
   const metaLine = meta.length ? `[${meta.join(" | ")}]\n` : "";
-  return `${metaLine}${t.content}\n— ${t.created_at.toISOString().slice(0, 10)}${t.source ? ` (${t.source})` : ""} · id: ${t.id}`;
+  return `${metaLine}${t.content}\n— ${t.created_at.toISOString().slice(0, 10)}${t.source ? ` (${t.source})` : ""} · scope: ${t.scope} · id: ${t.id}`;
 }

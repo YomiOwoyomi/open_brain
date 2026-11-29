@@ -11,15 +11,18 @@ import OpenAI from "openai";
 
 const has = (v) => typeof v === "string" && v.trim().length > 0;
 
-function useGoogle() {
-  const p = process.env.EMBEDDING_PROVIDER;
-  return p === "google" || p === "gemini";
-}
-
-function useOllama() {
-  if (process.env.EMBEDDING_PROVIDER === "ollama") return true;
-  if (!useGoogle() && !has(process.env.OPENAI_API_KEY) && has(process.env.OLLAMA_HOST)) return true;
-  return false;
+/**
+ * Select the provider with the same rules as src/embeddings.ts
+ * (resolveProvider): the stub first, "gemini" as another name for "google",
+ * the old default with no value, and null for an unknown value.
+ */
+function resolveProvider() {
+  const raw = (process.env.EMBEDDING_PROVIDER || "").trim().toLowerCase();
+  if (raw === "stub") return process.env.OPEN_BRAIN_TEST === "1" ? "stub" : "stub-outside-test";
+  if (raw === "") return !has(process.env.OPENAI_API_KEY) && has(process.env.OLLAMA_HOST) ? "ollama" : "openai";
+  if (raw === "gemini") return "google";
+  if (raw === "openai" || raw === "google" || raw === "ollama") return raw;
+  return null;
 }
 
 function main() {
@@ -28,8 +31,18 @@ function main() {
   const dbUrl = process.env.DATABASE_URL;
   const openaiKey = process.env.OPENAI_API_KEY;
   const googleKey = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
-  const useGoogleProvider = useGoogle();
-  const ollama = useOllama();
+  const provider = resolveProvider();
+  if (provider === "stub-outside-test") {
+    console.error("FAIL: EMBEDDING_PROVIDER=stub is for tests only. It needs OPEN_BRAIN_TEST=1.");
+    process.exit(1);
+  }
+  if (provider === null) {
+    console.error("FAIL: EMBEDDING_PROVIDER has an unknown value. Use one of: openai, google, ollama, stub.");
+    process.exit(1);
+  }
+  const useGoogleProvider = provider === "google";
+  const ollama = provider === "ollama";
+  const stub = provider === "stub";
 
   if (!has(dbUrl)) {
     console.error("FAIL: DATABASE_URL is missing or empty in .env");
@@ -49,7 +62,9 @@ function main() {
     console.log("    (debug) " + redacted);
   }
 
-  if (useGoogleProvider) {
+  if (stub) {
+    console.log("OK: Using the stub embedder (tests only; the HTTP modes refuse it outside test mode)");
+  } else if (useGoogleProvider) {
     if (!has(googleKey)) {
       console.error("FAIL: GOOGLE_API_KEY (or GEMINI_API_KEY) is missing or empty. Set it in .env when EMBEDDING_PROVIDER=google.");
       process.exit(1);
@@ -78,11 +93,10 @@ function main() {
       if (tableExists) {
         console.log("OK: thoughts table exists");
       } else {
-        const schemaHint = useGoogleProvider || ollama
-          ? "Run schema-ollama.sql (768 dimensions) in your database."
-          : "Run schema.sql or schema-ollama.sql in your database.";
+        const schemaHint = "Run: npm run migrate";
         console.log("WARN: thoughts table not found. " + schemaHint);
       }
+      if (stub) return;
       if (useGoogleProvider) return testGoogle(googleKey);
       if (ollama) return testOllama();
       return testOpenAI(openaiKey);
