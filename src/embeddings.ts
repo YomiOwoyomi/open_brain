@@ -212,7 +212,12 @@ function embeddingError(provider: Provider | "test", err: unknown, timedOut: boo
 export async function embed(text: string): Promise<number[]> {
   const provider: Provider | "test" = testEmbedder ? "test" : resolveProvider();
   const timeoutMs = testTimeoutMs ?? EMBED_TIMEOUT_MS;
-  const signal = AbortSignal.timeout(timeoutMs);
+  // A normal timer, not AbortSignal.timeout(): that timer does not keep the
+  // event loop alive, so a process with nothing else to do could end before
+  // the timeout fires and leave the call with no result. finally clears it.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException("The embedding call timed out.", "TimeoutError")), timeoutMs);
+  const signal = controller.signal;
   const run = (): Promise<number[]> => {
     if (testEmbedder) return testEmbedder(text, signal);
     switch (provider) {
@@ -237,6 +242,7 @@ export async function embed(text: string): Promise<number[]> {
   } catch (err) {
     throw embeddingError(provider, err, signal.aborted, timeoutMs);
   } finally {
+    clearTimeout(timer);
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
