@@ -22,6 +22,9 @@ One shared memory layer for Cursor, Claude, and any MCP client: thoughts stored 
 - `schema.sql` / `schema-ollama.sql`
 - `package-lock.json`
 - `tsconfig.json`
+- `Dockerfile`, `.dockerignore`, `compose.yaml` (the stack of the private door)
+- `deploy/` (systemd unit example and backup example, placeholder paths only)
+- `docs/errors.md` (the `OB_` codes and the start exit codes)
 
 _Navigation auto-synced by `scripts/sync_agents_md.py`. Edit Purpose above; re-run sync after adding/removing folders or key files._
 <!-- AGENTS-NAV END -->
@@ -58,5 +61,9 @@ Treat `README.md`, `package.json`, `src/`, `schema*.sql`, and `scripts/` as auth
 3. Set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/open_brain_test` in the shell, then run `npm test`.
 4. Stop the container with `npm run test:db:down`.
 5. Run `npm run typecheck`. The test runner does not check types, so this command checks the source and the test files.
+
+### HTTP mode
+
+`OPEN_BRAIN_MODE=http` starts the private door (`src/http.ts`), after the configuration check and the start checks (`src/config.ts`). Only `src/index.ts` calls `process.exit`. Door tests listen on `127.0.0.1` with port 0 and close the door at the end. A change to `Dockerfile`, `compose.yaml` or `deploy/` has no automated test: check it by hand with a throwaway Compose project (`docker compose -p <name>`) and remove it with `docker compose -p <name> down -v`.
 
 The test database name must end in `_test`. Tests never read `.env`, and in test mode the server never uses `DATABASE_URL`. Do not run `npm run init-db` or mutate a database without explicit approval. Workers own explicit files; reviewers are read-only.

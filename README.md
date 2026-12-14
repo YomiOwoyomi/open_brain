@@ -6,6 +6,7 @@ One shared memory layer for Cursor, Claude, and any MCP client: thoughts stored 
 - **Retrieve**: Semantic search by meaning, list recent thoughts, or view stats. Results include the row id.
 - **Invalidate**: Soft-delete a thought by id — it stops appearing in search and counts but is never hard-deleted.
 - **Same brain everywhere**: One Postgres DB and one MCP server; point Cursor, Claude Desktop, and other clients at it.
+- **Private door**: Run the server on a home server in Docker, and connect each client over your tailnet. See [Private door on a home server](#4-private-door-on-a-home-server-http-mode).
 
 ## Prerequisites
 
@@ -172,6 +173,111 @@ For **Google** or **Ollama** embeddings, add `EMBEDDING_PROVIDER` and the matchi
 
 Restart the client after changing the config.
 
+## 4. Private door on a home server (HTTP mode)
+
+The private door is one HTTP server on your tailnet. All your clients use the same server and the same database, so you do not need a copy of the server on each machine. The door has all 5 tools at `http://<tailnet-ip>:8787/mcp`.
+
+**WARNING:** The private door has no sign-in. Each device on your tailnet can read and change your notes. Add a Tailscale ACL that permits port 8787 only from your own devices.
+
+**CAUTION:** Do not run the HTTP mode outside Docker on a machine with a public network. Outside Docker, the door listens on each interface of the machine. In Docker, the Compose file publishes the port on `TAILNET_IP` only.
+
+### First five minutes
+
+You need Docker with Compose, and Tailscale on the home server.
+
+1. Copy the example file: `cp .env.example .env`.
+2. In `.env`, set these values:
+   - `TAILNET_IP`: the tailnet address of the home server (`tailscale ip -4`).
+   - `PRIVATE_ALLOWED_HOSTS`: the same address, with no port. If your clients use a MagicDNS name, add the name too, separated by a comma.
+   - `POSTGRES_PASSWORD`: a long password of letters and digits only.
+   - `EMBEDDING_PROVIDER=ollama`.
+3. Start the database: `docker compose up -d postgres`.
+4. Apply the schema: `docker compose run --rm open_brain npm run migrate`. The output is `OK: applied migration 1`.
+5. Start the stack: `docker compose up -d`.
+6. Pull the embedding model: `docker compose exec ollama ollama pull nomic-embed-text`.
+7. Make sure that the door is ready: `curl http://<tailnet-ip>:8787/readyz`. The result is `{"status":"ready",...}`.
+8. Connect one client (see the blocks below).
+9. In the first client, ask: "Remember in scope house: the furnace filter size is 20x25x1."
+10. In a second client, ask: "Search scope house: what is the size of the furnace filter?" The fact with `20x25x1` comes first.
+
+### Client blocks
+
+Replace `<tailnet-ip>` with the tailnet address of the home server.
+
+**Claude Code** (also the Code tab of Claude Desktop, which uses the same settings):
+
+```bash
+claude mcp add --transport http --scope user open-brain http://<tailnet-ip>:8787/mcp
+```
+
+**Cursor** (`.cursor/mcp.json` or the global MCP settings):
+
+```json
+{
+  "mcpServers": {
+    "open-brain": { "url": "http://<tailnet-ip>:8787/mcp" }
+  }
+}
+```
+
+**Claude Desktop chat** (not tested yet): Claude Desktop chat reads local servers from its configuration file. A bridge such as `mcp-remote` can connect it to the door. If it does not work, use the public door through the cloud connector when a later release adds it.
+
+```json
+{
+  "mcpServers": {
+    "open-brain": { "command": "npx", "args": ["-y", "mcp-remote", "http://<tailnet-ip>:8787/mcp", "--allow-http"] }
+  }
+}
+```
+
+**Phone:** the phone app connects through the Anthropic cloud, which can not reach the tailnet. A later release adds a public door for the phone.
+
+Each client must give `scope` in `capture_thought`, `search_brain` and `list_recent`. Add a line to the instructions of each client, for example: "Use scope house for home facts and work for project facts."
+
+### If the private door does not connect
+
+Do these checks in order:
+
+1. Run `curl http://<tailnet-ip>:8787/healthz`. If you get `403`, the host name that the client uses is not in `PRIVATE_ALLOWED_HOSTS`. The log line has `rejected_host`: add that name with no port.
+2. If you get no connection, make sure that `TAILNET_IP` is the address of `tailscale ip -4`, and that the device is on the tailnet. A request to the LAN address gets no connection, as designed.
+3. If the client refuses the address, it can refuse plain HTTP for an address that is not localhost. Claude Code and Cursor accept it.
+4. Run `curl http://<tailnet-ip>:8787/readyz`. The body names the failed check:
+   - `embedding`: the model is not pulled. Run `docker compose exec ollama ollama pull nomic-embed-text`.
+   - `schema`: the migration is not applied. Run `docker compose run --rm open_brain npm run migrate`.
+   - `database`: Postgres does not run. Run `docker compose ps` and `docker compose logs postgres`.
+5. Read the log: `docker compose logs open_brain`. Each request has one JSON line. A start error has a code: see [docs/errors.md](docs/errors.md).
+
+### Deploy a new version
+
+1. Run `git pull`.
+2. Stop the server: `docker compose stop open_brain`. An old server process can hold a lock on the table, and `npm run migrate` stops after a 10-second lock wait.
+3. Build the image: `docker compose build open_brain`.
+4. Apply the migrations: `docker compose run --rm open_brain npm run migrate`. A run also labels the rows that an old process stored with no model.
+5. Start the server: `docker compose up -d`.
+6. Restart each MCP client.
+7. Check the door:
+   1. `curl http://<tailnet-ip>:8787/healthz` shows the new version.
+   2. `curl http://<tailnet-ip>:8787/readyz` shows `ready`.
+   3. `brain_stats` in a client shows the count that you expect.
+   4. A search for a known part number (for example `20x25x1`) returns the fact first.
+
+To roll back, check out the earlier tag, then do steps 2, 3 and 5. A migration is not undone: each migration adds columns only, so the earlier version can still read the table.
+
+### Start at boot and backups
+
+- `deploy/open-brain.service.example` is a systemd unit. It waits for Docker and for the tailnet address, then runs `docker compose up -d`. The file has the install steps.
+- `deploy/backup.example.sh` writes one dump each night with mode 600 and removes dumps that are older than 14 days. The file has the weekly copy step and a restore test in a scratch container.
+- After you install the unit, do one power cycle of the home server. The private door must answer with no manual work.
+
+### Run the tests
+
+1. Start a throwaway test database: `npm run test:db:up`.
+2. Set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/open_brain_test` in the shell.
+3. Run `npm test`. The tests use the stub embedder and never read `.env`.
+4. Stop the test database: `npm run test:db:down`.
+
+See "Tests" in [AGENTS.md](AGENTS.md) for the rules.
+
 ## MCP tools
 
 > **Breaking change (unreleased).** `capture_thought`, `search_brain` and `list_recent` now require `scope`. A call with no `scope` fails. Each tool also rejects an unknown key, for example a misspelled one. The server needs Node.js 22 or later (`engines >=22`). After you update, run `npm run build`, then `npm run migrate`, and update the capture instructions of each client. See [CHANGELOG.md](CHANGELOG.md).
@@ -219,7 +325,11 @@ Each run of `npm run migrate` gives a model to each row that has none, if the ve
 ## Project layout
 
 - `schema.sql` – Postgres + pgvector schema for OpenAI (1536 dims). `schema-ollama.sql` for Ollama/Google (768 dims). Both include `updated_at` and `invalidated_at` for soft-delete support.
-- `src/index.ts` – Start file: makes the MCP server and starts stdio.
+- `src/index.ts` – Start file: starts stdio, or the private door when `OPEN_BRAIN_MODE=http`.
+- `src/http.ts` – The door app: host check, `/healthz`, `/readyz`, the request log and the stateless `/mcp` route.
+- `src/config.ts` – The configuration check and the start checks of the HTTP mode.
+- `Dockerfile`, `compose.yaml` – The image and the stack (Postgres, Ollama, the server).
+- `deploy/` – The systemd unit example and the backup example.
 - `src/tools.ts` – The 5 tools (capture, search, list, stats, invalidate), the door profiles and the one error wrapper.
 - `src/errors.ts` – The `OB_` error codes. `docs/errors.md` explains each code.
 - `src/migrate.ts` and `migrations/` – The migrations that `npm run migrate` applies.

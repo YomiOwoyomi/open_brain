@@ -10,6 +10,15 @@ On the public door, a tool error shows only `Error: the request failed.`. The de
 
 A validation error comes from the MCP SDK, so its text starts with `Input validation error`. Each custom validation message ends with `(OB_VALIDATION)`.
 
+In the HTTP mode, a start error stops the server with an exit code:
+
+| Exit code | Cause |
+|---|---|
+| 78 | `OB_CONFIG_MISSING`, `OB_CONFIG_INVALID` or `OB_SCHEMA_OLD`. The server writes one line for each configuration problem. |
+| 1 | `OB_DB_UNAVAILABLE` after 60 seconds of retries, or another database error (for example a wrong password). Only `OB_DB_UNAVAILABLE` is tried again. |
+
+On the private door, the error detail line in the log is JSON with a `request_id`. The request log line of the same request has the same `request_id`.
+
 ## OB_CONFIG_MISSING
 
 A required environment variable is not set. The message names the variable, never a value.
@@ -18,9 +27,11 @@ Fix: add the variable to `.env`. See `.env.example` for each variable.
 
 ## OB_CONFIG_INVALID
 
-An environment variable has a value that the server does not accept, for example an unknown `EMBEDDING_PROVIDER`.
+An environment variable has a value that the server does not accept, for example an unknown `EMBEDDING_PROVIDER`, a host name with a port in `PRIVATE_ALLOWED_HOSTS`, or `PUBLIC_DOOR=on` in a version with no public door.
 
-Fix: use one of the values that `.env.example` lists for the variable.
+At start, the HTTP mode also gives this code when the vector column of the database has another size than the provider makes (for example a 1536-value table with `EMBEDDING_PROVIDER=ollama`).
+
+Fix: use one of the values that `.env.example` lists for the variable. For a vector size fault, set the provider that made the database.
 
 ## OB_SCHEMA_OLD
 
