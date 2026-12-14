@@ -94,7 +94,9 @@ test("the names in .env.example are the names that the check knows (G41)", () =>
   const text = readFileSync(new URL("../.env.example", import.meta.url), "utf8");
   // Read the names in comment lines too (the two test variables are commented out).
   const names = new Set([...text.matchAll(/^#?\s*([A-Z][A-Z0-9_]*)=/gm)].map((m) => m[1]));
-  names.delete("TAILNET_IP"); // Only the Compose file reads it.
+  // Only the Compose file reads these two.
+  names.delete("TAILNET_IP");
+  names.delete("POSTGRES_PASSWORD");
   assert.deepEqual([...names].sort(), [...CONFIG_VARIABLES].sort());
 });
 

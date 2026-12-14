@@ -1,0 +1,79 @@
+# The Open Brain stack on the home server (task H2): Postgres with pgvector,
+# Ollama for the embeddings, and the server.
+#
+# Only open_brain publishes ports:
+#   - 8787, the private door, on the tailnet address only. An empty
+#     TAILNET_IP stops Compose, because "${TAILNET_IP}:8787" with an empty
+#     value would publish the port on each interface (gap G1).
+#   - 8788, the public door (a later release), on loopback only, for the tunnel.
+#
+# First run (the order matters):
+#   1. docker compose up -d postgres
+#   2. docker compose run --rm open_brain npm run migrate   (after approval)
+#   3. docker compose up -d
+#   4. docker compose exec ollama ollama pull nomic-embed-text
+#
+# Values come from .env in this folder. TAILNET_IP and POSTGRES_PASSWORD are
+# read by this file only.
+
+# One log rotation rule for each service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: open_brain
+      POSTGRES_DB: open_brain
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U open_brain -d open_brain"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  ollama:
+    image: ollama/ollama
+    restart: unless-stopped
+    environment:
+      # Keep the model loaded, so the first search after a quiet hour is not slow.
+      OLLAMA_KEEP_ALIVE: "-1"
+    volumes:
+      - ollama:/root/.ollama
+    logging: *logging
+
+  open_brain:
+    build: .
+    restart: unless-stopped
+    # A small init process passes SIGTERM to Node and collects child processes.
+    init: true
+    env_file: .env
+    environment:
+      OPEN_BRAIN_MODE: http
+      # The port inside the container is fixed, because the published ports are fixed.
+      PRIVATE_PORT: "8787"
+      # The database and Ollama are on the Compose network. The password must
+      # have letters and digits only, because it is put into this URL as it is.
+      DATABASE_URL: postgresql://open_brain:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/open_brain
+      OLLAMA_HOST: http://ollama:11434
+    ports:
+      - "${TAILNET_IP:?TAILNET_IP is required}:8787:8787"
+      - "127.0.0.1:8788:8788"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    logging: *logging
+
+volumes:
+  pgdata:
+  ollama:
