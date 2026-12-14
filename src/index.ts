@@ -4,17 +4,20 @@
 // OPEN_BRAIN_MODE selects the mode:
 //   stdio (default) one MCP server on stdin and stdout, for a local client.
 //   http            the private door on PRIVATE_PORT (default 8787), with all 5 tools.
+//                   The start checks the configuration (exit code 78 for each
+//                   fault) and the database (exit code 78 for an old schema,
+//                   1 for a database that is down after 60 seconds).
 // The tools are in src/tools.ts and the doors in src/http.ts, so the tests can
 // use them without this file. Only this file calls process.exit.
 import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { registerTools, STDIO, NOOP_CONTEXT } from "./tools.js";
-import { startDoors, parseHostList, type RunningDoors } from "./http.js";
+import { registerTools, STDIO, PRIVATE, NOOP_CONTEXT } from "./tools.js";
+import { startDoors, type RunningDoors } from "./http.js";
+import { checkHttpConfig, formatProblem, runStartChecks, DEFAULT_START_DEPS, isConfigExit } from "./config.js";
+import { classifyError, docsLink } from "./errors.js";
+import { closePool } from "./db.js";
 import { VERSION } from "./version.js";
-
-/** The default port of the private door. */
-const DEFAULT_PRIVATE_PORT = 8787;
 
 /**
  * The address that the private door listens on. In the container it is each
@@ -29,19 +32,56 @@ async function startStdio(): Promise<void> {
   await server.connect(new StdioServerTransport());
 }
 
+/** The exit code for a configuration or schema fault (EX_CONFIG of sysexits.h). */
+const EXIT_CONFIG = 78;
+
+/** Write one JSON line to stderr. */
+function logLine(line: Record<string, unknown>): void {
+  process.stderr.write(`${JSON.stringify(line)}\n`);
+}
+
 async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
-  const port = env.PRIVATE_PORT?.trim() ? Number(env.PRIVATE_PORT) : DEFAULT_PRIVATE_PORT;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("PRIVATE_PORT must be a port number from 1 to 65535.");
+  // 1. The configuration check: one line for each problem, names only.
+  const { config, problems } = checkHttpConfig(env);
+  if (!config) {
+    for (const p of problems) console.error(formatProblem(p));
+    process.exit(EXIT_CONFIG);
   }
+
+  // 2. The database checks, with a retry while the database starts.
+  let result;
+  try {
+    result = await runStartChecks(env, {
+      ...DEFAULT_START_DEPS,
+      onRetry: (err, attempt) => logLine({ event: "start_retry", attempt, error_code: err.code }),
+    });
+  } catch (err) {
+    const ob = classifyError(err);
+    console.error(`${ob.code}: ${ob.message}${ob.next ? ` ${ob.next}` : ""} ${docsLink(ob.code)}`);
+    await closePool().catch(() => {});
+    process.exit(isConfigExit(ob) ? EXIT_CONFIG : 1);
+  }
+
+  // 3. The listeners.
   const doors: RunningDoors = await startDoors({
-    private: { port, host: LISTEN_HOST, allowedHosts: parseHostList(env.PRIVATE_ALLOWED_HOSTS) },
+    private: { port: config.privatePort, host: LISTEN_HOST, allowedHosts: config.privateAllowedHosts },
+  });
+
+  // 4. The start line: no secret and no address.
+  logLine({
+    event: "start",
+    mode: "http",
+    version: VERSION,
+    doors: [{ name: PRIVATE.name, port: doors.ports.private, tools: PRIVATE.tools, scopes: PRIVATE.allowedScopes }],
+    embedding_provider: config.provider,
+    schema_version: result.schemaVersion,
+    other_model_rows: result.otherModelRows,
   });
 
   // The shutdown handler: close the listeners and the pool, then exit.
   // docker stop sends SIGTERM; Ctrl+C sends SIGINT.
   const shutdown = (signal: string) => {
-    process.stderr.write(`${JSON.stringify({ event: "shutdown", signal })}\n`);
+    logLine({ event: "shutdown", signal });
     doors.close().then(
       () => process.exit(0),
       () => process.exit(1),
