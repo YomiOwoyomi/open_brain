@@ -166,6 +166,23 @@ export function resolveDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string
   return url;
 }
 
+/** The default number of connections in the pool. */
+export const DEFAULT_POOL_MAX = 5;
+let poolMax = DEFAULT_POOL_MAX;
+
+/**
+ * Set the number of connections of the next pool (Gate 1 item G37). A wait for
+ * a free connection counts against connectionTimeoutMillis and then shows as
+ * OB_DB_UNAVAILABLE, so the test of 10 parallel calls sets a size of 10 and a
+ * slow runner can not fail it. Call it before the first query or after
+ * closePool(): a pool that exists keeps its size, so the call throws.
+ */
+export function setPoolMax(max: number): void {
+  if (!Number.isInteger(max) || max < 1) throw new Error("The pool size must be a whole number of 1 or more.");
+  if (pool) throw new Error("The pool exists. Call closePool() before setPoolMax().");
+  poolMax = max;
+}
+
 function getPool(): Pool {
   // Read the URL again on each call. If the mode or the URL changed after the
   // pool was made (for example, test mode turned on late), refuse to use the
@@ -178,7 +195,7 @@ function getPool(): Pool {
     poolUrl = url;
     pool = new pg.Pool({
       connectionString: url,
-      max: 5,
+      max: poolMax,
       // Fail a connection attempt after 5 seconds, not after the OS timeout.
       connectionTimeoutMillis: 5_000,
       // Postgres stops a statement that runs longer than 10 seconds.
@@ -218,8 +235,8 @@ export async function closePool(): Promise<void> {
 /**
  * Check that the database has the schema version that the code needs.
  * Throws OB_SCHEMA_OLD when the version is lower (for example, a database
- * that has no schema_migrations table is version 0). The HTTP doors call it
- * at start; a later task adds that call.
+ * that has no schema_migrations table is version 0). The HTTP mode calls it
+ * at start (task H1b).
  */
 export async function checkSchemaVersion(): Promise<number> {
   const version = await readSchemaVersion(getPool());

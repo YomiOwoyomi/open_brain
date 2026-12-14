@@ -2,7 +2,7 @@
 //
 // registerTools(server, profile, ctx) adds the tools of one profile to one
 // McpServer. The start file (src/index.ts) calls it for stdio. The HTTP doors
-// (a later task) call it once for each request, with a new ctx. The tests
+// (src/http.ts) call it once for each request, with a new ctx. The tests
 // call it with an in-memory transport, so a test can use the tools with no
 // process and no port.
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -86,18 +86,47 @@ export interface CallRecord {
 }
 
 /**
+ * One line that a tool writes to the log: an error detail, or the note of a
+ * degraded search. It has the code and the message only, never row content,
+ * a query or a token (redaction rule).
+ */
+export interface ToolLogEntry {
+  event: "tool_error" | "search_degraded";
+  tool: ToolName;
+  code: ErrorCode;
+  message: string;
+}
+
+/**
  * The context of one request. Each HTTP request gets its own ctx, so two
  * parallel requests never share it. Stdio uses NOOP_CONTEXT.
  */
 export interface RequestContext {
   readonly requestId: string;
   record(result: CallRecord): void;
+  /**
+   * Write one tool log line (Gate 1 item G36). A door writes it as JSON with
+   * request_id. With no log function, the line goes to stderr as plain text.
+   */
+  log?(entry: ToolLogEntry): void;
 }
 
 export const NOOP_CONTEXT: RequestContext = Object.freeze({
   requestId: "stdio",
   record() {},
 });
+
+/** The plain stderr text of one tool log line (stdio, and a ctx with no log function). */
+export function plainLogLine(entry: ToolLogEntry, requestId: string): string {
+  const what = entry.event === "tool_error" ? "failed" : "is degraded";
+  return `${entry.code}: ${entry.tool} ${what} (request ${requestId}): ${entry.message}`;
+}
+
+/** Write one tool log line through ctx.log, or as plain text to stderr. */
+function writeToolLog(ctx: RequestContext, entry: ToolLogEntry): void {
+  if (ctx.log) ctx.log(entry);
+  else console.error(plainLogLine(entry, ctx.requestId));
+}
 
 /** The fixed text of a tool error on the public door. */
 export const PUBLIC_ERROR_TEXT = "Error: the request failed.";
@@ -157,7 +186,7 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
       return { content: [{ type: "text", text: out.text }] };
     } catch (err) {
       const ob = classifyError(err);
-      console.error(`${ob.code}: ${tool} failed (request ${ctx.requestId}): ${ob.message}`);
+      writeToolLog(ctx, { event: "tool_error", tool, code: ob.code, message: ob.message });
       ctx.record({ is_error: true, error_code: ob.code, degraded: false });
       return { content: [{ type: "text", text: errorText(tool, ob, p.publicErrors) }], isError: true };
     }
@@ -375,7 +404,7 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
           // Only a failed or slow embedding call degrades the search. A configuration
           // error (for example no API key) fails, so it does not stay hidden.
           if (ob.code !== "OB_EMBEDDING_UNAVAILABLE") throw ob;
-          console.error(`${ob.code}: search_brain is degraded (request ${ctx.requestId}): ${ob.message}`);
+          writeToolLog(ctx, { event: "search_degraded", tool: "search_brain", code: ob.code, message: ob.message });
         }
         const degraded = queryVector === null;
         if (degraded && partTokens(query).length === 0 && wordTokens(query).length === 0) {
