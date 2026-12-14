@@ -12,7 +12,8 @@
 // because that helper runs express.json() before each other middleware
 // (Gate 1 item G1). The middleware order is:
 //   0. the request log (one JSON line for each request, also a rejected one),
-//   1. the host check (hostHeaderValidation of the SDK),
+//   1. the host check (hostHeaderValidation of the SDK), then the refusal of
+//      each request with an Origin header (no browser on this door),
 //   2. GET /healthz and GET /readyz,
 //   3. (public door, task U2: the limits and the sign-in),
 //   4. express.json() with a limit of 100 kb,
@@ -74,6 +75,24 @@ export type ReadinessResult =
   | { status: "ready"; other_model_rows: number }
   | { status: "not_ready"; failed: "database" | "schema" | "embedding"; error_code: ErrorCode };
 
+/** How long /readyz keeps the result of the embedding check (review fix D2). */
+export const READINESS_EMBEDDING_TTL_MS = 30_000;
+
+/**
+ * Wrap fn so that its promise (a result or an error) is kept for ttlMs.
+ * Parallel calls share the one pending promise, so only one check runs at a
+ * time. /readyz uses it for the embedding call, which can cost money with a
+ * cloud provider: polling /readyz then makes at most one call each 30 seconds.
+ */
+export function cacheFor<T>(fn: () => Promise<T>, ttlMs: number, now: () => number = Date.now): () => Promise<T> {
+  let entry: { at: number; promise: Promise<T> } | null = null;
+  return () => {
+    const t = now();
+    if (entry === null || t - entry.at >= ttlMs) entry = { at: t, promise: fn() };
+    return entry.promise;
+  };
+}
+
 /** Run the checks in order and stop at the first that fails. */
 export async function checkReadiness(r: Readiness): Promise<ReadinessResult> {
   try {
@@ -96,6 +115,8 @@ export async function checkReadiness(r: Readiness): Promise<ReadinessResult> {
 
 /** The maximum length of a rejected host name in the log. */
 const MAX_LOGGED_HOST = 255;
+/** The maximum length of the request path in the log. */
+const MAX_LOGGED_PATH = 128;
 
 /** The values of the MCP call of one request, for its log line. */
 interface CallInfo {
@@ -137,7 +158,8 @@ function requestLog(profile: DoorProfile, allowedHosts: readonly string[], log: 
         request_id: res.locals.requestId,
         door: profile.name,
         http_method: req.method,
-        path: req.path,
+        // The client chooses the path, so the log keeps 128 characters at most.
+        path: req.path.slice(0, MAX_LOGGED_PATH),
         method: call.method,
         tool: call.tool,
         http_status: res.statusCode,
@@ -148,6 +170,11 @@ function requestLog(profile: DoorProfile, allowedHosts: readonly string[], log: 
         degraded: call.record?.degraded ?? false,
         duration_ms: Number((process.hrtime.bigint() - started) / 1_000_000n),
       };
+      // A browser request: the Origin value is not logged (the client chooses it).
+      if (res.locals.rejectedOrigin === true) {
+        line.rejected_origin = true;
+        line.hint = "A request with an Origin header (a browser) is refused on this door.";
+      }
       // A rejected host: the name (cut to 255 characters) and the variable to change.
       const hostname = hostnameOf(req.headers.host);
       if (res.statusCode === 403 && (hostname === null || !allowedHosts.includes(hostname))) {
@@ -165,10 +192,30 @@ function jsonRpcError(code: number, message: string) {
   return { jsonrpc: "2.0", error: { code, message }, id: null };
 }
 
-/** Clean a host list: trim each name, drop the empty ones. */
+/**
+ * Clean a host list: trim each name, change it to lower case (URL.hostname,
+ * which the host check compares, is lower case), drop the empty ones.
+ */
 export function parseHostList(value: string | readonly string[] | undefined): string[] {
   const items = typeof value === "string" ? value.split(",") : (value ?? []);
-  return items.map((h) => h.trim()).filter((h) => h !== "");
+  return items
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h !== "")
+    .map(normalizeBracketedHost);
+}
+
+/**
+ * Write a bracketed IPv6 entry in the short form that URL.hostname gives
+ * (for example [fd00:0:0::1] becomes [fd00::1]), so that it can match. Any
+ * other entry, or one that URL can not read, stays as it is.
+ */
+function normalizeBracketedHost(h: string): string {
+  if (!/^\[[^\]]*\]$/.test(h)) return h;
+  try {
+    return new URL(`http://${h}`).hostname;
+  } catch {
+    return h;
+  }
 }
 
 /**
@@ -191,7 +238,12 @@ export function createDoorApp(options: DoorOptions): Express {
     throw new Error("The host list of the door is empty. Set PRIVATE_ALLOWED_HOSTS.");
   }
   const log = options.log ?? stderrJsonLog;
-  const readiness = options.readiness ?? DEFAULT_READINESS;
+  const baseReadiness = options.readiness ?? DEFAULT_READINESS;
+  // The embedding check is kept for 30 seconds; the database checks run each time.
+  const readiness: Readiness = {
+    ...baseReadiness,
+    embedding: cacheFor(baseReadiness.embedding, READINESS_EMBEDDING_TTL_MS),
+  };
 
   const app = express();
   // The X-Powered-By header names the framework, which no client needs.
@@ -205,6 +257,19 @@ export function createDoorApp(options: DoorOptions): Express {
   //    header. This blocks DNS rebinding from a web page.
   app.use(hostHeaderValidation(allowedHosts));
 
+  // 1b. No browser request (review fix D1). A web page on a tailnet device
+  //     can send a POST to the door address with no CORS preflight. Each
+  //     browser sends an Origin header with such a request, and no MCP client
+  //     of the private door sends one, so a request with Origin is refused.
+  app.use((req, res, next) => {
+    if (req.headers.origin !== undefined) {
+      res.locals.rejectedOrigin = true;
+      res.status(403).json(jsonRpcError(-32000, "A browser request is not permitted on this door."));
+      return;
+    }
+    next();
+  });
+
   // 2. The liveness check. It does not call the database.
   app.get("/healthz", (_req, res) => {
     res.json({ status: "ok", version: VERSION });
@@ -213,9 +278,15 @@ export function createDoorApp(options: DoorOptions): Express {
   // 2b. The readiness check of the private door: the database and its schema,
   //     and one embedding call. The public door has no /readyz.
   app.get("/readyz", (_req, res) => {
-    void checkReadiness(readiness).then((result) => {
-      res.status(result.status === "ready" ? 200 : 503).json(result);
-    });
+    checkReadiness(readiness)
+      .then((result) => {
+        res.status(result.status === "ready" ? 200 : 503).json(result);
+      })
+      // checkReadiness() catches each check, so this is a last guard: an
+      // unhandled rejection would stop the whole process.
+      .catch(() => {
+        if (!res.headersSent) res.status(503).json({ status: "not_ready", failed: "internal" });
+      });
   });
 
   // 4. The body parser. It reads only a JSON content type, so a POST with
@@ -225,6 +296,15 @@ export function createDoorApp(options: DoorOptions): Express {
 
   // 5. The MCP route.
   app.post("/mcp", (req, res) => {
+    // Only a body that express.json() parsed reaches the transport (review
+    // fix D1). The SDK checks only that the Content-Type contains
+    // "application/json", so "text/plain; x=application/json" would skip the
+    // parser, its 100 kb limit and the batch check, and the transport would
+    // read the raw body itself.
+    if (!req.is("application/json") || req.body === undefined) {
+      res.status(415).json(jsonRpcError(-32000, "Unsupported Media Type: Content-Type must be application/json"));
+      return;
+    }
     void handleMcpPost(req, res, profile, log);
   });
   // A stateless door has no SSE stream (GET) and no session (DELETE).

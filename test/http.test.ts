@@ -8,10 +8,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createDoorApp, startDoors, parseHostList, type RunningDoors, type Readiness } from "../src/http.js";
+import { createDoorApp, startDoors, parseHostList, cacheFor, type RunningDoors, type Readiness } from "../src/http.js";
 import { ObError } from "../src/errors.js";
 import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, STDIO } from "../src/tools.js";
-import { closePool, setPoolMax, DEFAULT_POOL_MAX } from "../src/db.js";
+import { closePool, setPoolMax, DEFAULT_POOL_MAX, readVectorDims } from "../src/db.js";
 import { VERSION } from "../src/version.js";
 import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
 
@@ -252,9 +252,17 @@ test("close() closes the listener and the pool, and a second call waits for the 
 
 // Task H1c: the request log and /readyz.
 
-/** Wait until the log has n lines: a line is written when the response closes. */
-async function waitForLines(lines: unknown[], n: number): Promise<void> {
-  for (let i = 0; i < 100 && lines.length < n; i++) await new Promise((r) => setTimeout(r, 10));
+/**
+ * Wait until the log has a line that the test needs. A line is written when
+ * the response closes, which can be after the client call resolves. Throws
+ * on timeout, so a failure names the cause.
+ */
+async function waitFor(done: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > end) throw new Error("the expected log line was not written");
+    await new Promise((r) => setTimeout(r, 10));
+  }
 }
 
 /** Run fn with EMBEDDING_PROVIDER set to value, then restore it. */
@@ -281,7 +289,7 @@ test("the log line of a capture has the tool name, is_error false and no content
     );
     assert.notEqual(r.isError, true);
     await client.close();
-    await waitForLines(lines, 1);
+    await waitFor(() => lines.some((l) => l.method === "tools/call"));
     const callLines = lines.filter((l) => l.method === "tools/call");
     assert.equal(callLines.length, 1);
     const line = callLines[0];
@@ -306,7 +314,7 @@ test("a capture with 8193 characters writes is_error true, though the wrapper ne
     const r = await client.callTool({ name: "capture_thought", arguments: { content: "x".repeat(8193), scope: "house" } });
     assert.equal(r.isError, true);
     await client.close();
-    await waitForLines(lines, 1);
+    await waitFor(() => lines.some((l) => l.method === "tools/call"));
     const line = lines.find((l) => l.method === "tools/call");
     assert.equal(line?.tool, "capture_thought");
     assert.equal(line?.is_error, true);
@@ -322,7 +330,7 @@ test("a call of a tool name that is not in the profile is logged as unknown", as
   try {
     const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drop table thoughts", arguments: {} } };
     await (await post(url, JSON.stringify(body))).text();
-    await waitForLines(lines, 1);
+    await waitFor(() => lines.some((l) => l.method === "tools/call"));
     const line = lines.find((l) => l.method === "tools/call");
     assert.equal(line?.tool, "unknown");
     assert.equal(line?.is_error, true);
@@ -337,7 +345,7 @@ test("a request with no JSON-RPC message has method and tool null, and the error
   try {
     await (await fetch(`${url}/healthz`)).text();
     await (await fetch(`${url}/mcp`)).text();
-    await waitForLines(lines, 2);
+    await waitFor(() => lines.length >= 2);
     for (const line of lines) {
       assert.equal(line.method, null);
       assert.equal(line.tool, null);
@@ -351,7 +359,7 @@ test("a request with no JSON-RPC message has method and tool null, and the error
     const client = await connectClient(url);
     await withProvider("not-a-provider", () => client.callTool({ name: "capture_thought", arguments: { content: "x", scope: "house" } }));
     await client.close();
-    await waitForLines(lines, 2);
+    await waitFor(() => lines.some((l) => l.event === "tool_error") && lines.some((l) => l.method === "tools/call"));
     const detail = lines.find((l) => l.event === "tool_error");
     const request = lines.find((l) => l.method === "tools/call");
     assert.ok(detail && request);
@@ -377,7 +385,7 @@ test("a rejected host is logged with the name, cut at 255 characters, and the va
       req.on("error", reject);
       req.end();
     });
-    await waitForLines(lines, 1);
+    await waitFor(() => lines.length >= 1);
     assert.equal(lines[0].http_status, 403);
     assert.equal(String(lines[0].rejected_host).length, 255);
     assert.match(String(lines[0].hint), /PRIVATE_ALLOWED_HOSTS/);
@@ -428,4 +436,118 @@ test("/readyz with the real checks answers ready on the test database", dbTestOp
   } finally {
     await doors.close();
   }
+});
+
+// Review fix D1: a browser request can not reach the tools.
+
+test("a body with a content type that is not application/json gets 415, also when a parameter names application/json", async () => {
+  const { doors, url } = await startTestDoor();
+  try {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    for (const ct of ["text/plain; x=application/json", "text/plain;charset=application/json", "application/x-www-form-urlencoded; a=application/json"]) {
+      const res = await post(url, body, { "content-type": ct });
+      assert.equal(res.status, 415, ct);
+      assert.doesNotMatch(await res.text(), /capture_thought/, ct);
+    }
+  } finally {
+    await doors.close();
+  }
+});
+
+test("a request with an Origin header gets 403 on each route, and the log names the cause", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const mcp = await post(url, JSON.stringify(INITIALIZE), { origin: "https://example.com" });
+    assert.equal(mcp.status, 403);
+    assert.equal((await fetch(`${url}/healthz`, { headers: { origin: "https://example.com" } })).status, 403);
+    // The same origin as the door is refused too: no browser client uses the private door.
+    assert.equal((await post(url, JSON.stringify(INITIALIZE), { origin: url })).status, 403);
+    await waitFor(() => lines.length >= 3);
+    assert.ok(lines.every((l) => l.rejected_origin === true));
+  } finally {
+    await doors.close();
+  }
+});
+
+// Review fix D2: /readyz makes at most one embedding call each 30 seconds.
+
+test("/readyz shares one embedding call between parallel and repeated requests", async () => {
+  let calls = 0;
+  const readiness: Readiness = {
+    database: async () => 1,
+    embedding: async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 20));
+      return [0];
+    },
+    otherModelRows: async () => 0,
+  };
+  const { doors, url } = await startTestDoor([], readiness);
+  try {
+    const parallel = await Promise.all([1, 2, 3].map(() => fetch(`${url}/readyz`)));
+    assert.deepEqual(parallel.map((r) => r.status), [200, 200, 200]);
+    assert.equal((await fetch(`${url}/readyz`)).status, 200);
+    assert.equal(calls, 1);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("cacheFor keeps a result and an error for the time, then calls again", async () => {
+  let t = 0;
+  let calls = 0;
+  const fail = cacheFor(async () => {
+    calls++;
+    throw new Error("down");
+  }, 100, () => t);
+  await assert.rejects(fail());
+  await assert.rejects(fail());
+  assert.equal(calls, 1);
+  t = 100;
+  await assert.rejects(fail());
+  assert.equal(calls, 2);
+});
+
+// Review fix D4: the tests that the testing specialist found missing.
+
+test("setPoolMax refuses a pool that exists, and close() releases it", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  const { doors } = await startTestDoor();
+  await readVectorDims(); // The pool exists now.
+  assert.throws(() => setPoolMax(10), /pool exists/);
+  await doors.close();
+  setPoolMax(DEFAULT_POOL_MAX); // closePool() ran.
+});
+
+test("/readyz answers 503 with failed database when the model count fails", async () => {
+  const readiness: Readiness = {
+    database: async () => 1,
+    embedding: async () => [0],
+    otherModelRows: async () => Promise.reject(Object.assign(new Error("refused"), { code: "ECONNREFUSED" })),
+  };
+  const { doors, url } = await startTestDoor([], readiness);
+  try {
+    const res = await fetch(`${url}/readyz`);
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { status: "not_ready", failed: "database", error_code: "OB_DB_UNAVAILABLE" });
+  } finally {
+    await doors.close();
+  }
+});
+
+// Review pass 2: real clients keep working.
+
+test("a POST with application/json and a charset parameter still reaches the transport", async () => {
+  const { doors, url } = await startTestDoor();
+  try {
+    const res = await post(url, JSON.stringify(INITIALIZE), { "content-type": "application/json; charset=utf-8" });
+    assert.equal(res.status, 200);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("parseHostList writes a bracketed IPv6 entry in the short form of URL.hostname", () => {
+  assert.deepEqual(parseHostList("[FD00:0:0::1], Brain.Example"), ["[fd00::1]", "brain.example"]);
 });

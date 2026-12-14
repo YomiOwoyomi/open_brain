@@ -238,10 +238,12 @@ Each client must give `scope` in `capture_thought`, `search_brain` and `list_rec
 
 Do these checks in order:
 
-1. Run `curl http://<tailnet-ip>:8787/healthz`. If you get `403`, the host name that the client uses is not in `PRIVATE_ALLOWED_HOSTS`. The log line has `rejected_host`: add that name with no port.
+1. Run `curl http://<tailnet-ip>:8787/healthz`. If you get `403`, read the log line of the request:
+   - `rejected_host`: the host name that the client uses is not in `PRIVATE_ALLOWED_HOSTS`. Add that name with no port.
+   - `rejected_origin`: the client sent an `Origin` header, as a browser does. The private door refuses each browser request, so that a web page can not use your notes.
 2. If you get no connection, make sure that `TAILNET_IP` is the address of `tailscale ip -4`, and that the device is on the tailnet. A request to the LAN address gets no connection, as designed.
 3. If the client refuses the address, it can refuse plain HTTP for an address that is not localhost. Claude Code and Cursor accept it.
-4. Run `curl http://<tailnet-ip>:8787/readyz`. The body names the failed check:
+4. Run `curl http://<tailnet-ip>:8787/readyz`. The door keeps the result of the embedding check for 30 seconds, so after a fix, wait 30 seconds before you check again. The body names the failed check:
    - `embedding`: the model is not pulled. Run `docker compose exec ollama ollama pull nomic-embed-text`.
    - `schema`: the migration is not applied. Run `docker compose run --rm open_brain npm run migrate`.
    - `database`: Postgres does not run. Run `docker compose ps` and `docker compose logs postgres`.

@@ -72,6 +72,12 @@ test("a bad port, a host with a port and PUBLIC_DOOR=on are refused", () => {
   assert.match(problemsOf({ ...VALID, PRIVATE_ALLOWED_HOSTS: "brain.example:8787" }).join("\n"), /with no port/);
   // A bracketed IPv6 name is a host name, not a name with a port.
   assert.deepEqual(problemsOf({ ...VALID, PRIVATE_ALLOWED_HOSTS: "[::1]" }), []);
+  // A bare IPv6 address can never match the host check, which keeps the brackets.
+  assert.match(problemsOf({ ...VALID, PRIVATE_ALLOWED_HOSTS: "fd00::1" }).join("\n"), /IPv6 address in brackets/);
+  assert.match(problemsOf({ ...VALID, PRIVATE_ALLOWED_HOSTS: "fd00::ab" }).join("\n"), /IPv6 address in brackets/);
+  assert.match(problemsOf({ ...VALID, PRIVATE_ALLOWED_HOSTS: "[::1]:8787" }).join("\n"), /with no port/);
+  // A name with capitals is changed to lower case, as URL.hostname is.
+  assert.deepEqual(checkHttpConfig({ ...VALID, PRIVATE_ALLOWED_HOSTS: "Brain.Example" }).config?.privateAllowedHosts, ["brain.example"]);
   assert.match(problemsOf({ ...VALID, PUBLIC_DOOR: "on" }).join("\n"), /PUBLIC_DOOR=on is not available/);
   assert.match(problemsOf({ ...VALID, PUBLIC_DOOR: "yes" }).join("\n"), /PUBLIC_DOOR must be off or on/);
   assert.deepEqual(problemsOf({ ...VALID, PUBLIC_DOOR: "off" }), []);
@@ -100,18 +106,27 @@ test("the names in .env.example are the names that the check knows (G41)", () =>
   assert.deepEqual([...names].sort(), [...CONFIG_VARIABLES].sort());
 });
 
-test("the start file exits with code 78 and one line for each problem", () => {
-  // The child runs in a temporary folder, so dotenv finds no .env file, and
-  // it gets a small environment with no database values.
+/** Run the start file in a child process, in a temporary folder (no .env), with a small environment. */
+function runStart(extra: NodeJS.ProcessEnv) {
   const require = createRequire(import.meta.url);
   const tsx = pathToFileURL(require.resolve("tsx")).href;
   const entry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
-  const env: NodeJS.ProcessEnv = { OPEN_BRAIN_MODE: "http", EMBEDDING_PROVIDER: "ollama" };
+  const env: NodeJS.ProcessEnv = { ...extra };
   for (const name of ["PATH", "Path", "SystemRoot", "TEMP", "TMP"]) if (process.env[name]) env[name] = process.env[name];
-  const run = spawnSync(process.execPath, ["--import", tsx, entry], { cwd: tmpdir(), env, encoding: "utf8", timeout: 60_000 });
+  return spawnSync(process.execPath, ["--import", tsx, entry], { cwd: tmpdir(), env, encoding: "utf8", timeout: 60_000 });
+}
+
+test("the start file exits with code 78 and one line for each problem", () => {
+  const run = runStart({ OPEN_BRAIN_MODE: "http", EMBEDDING_PROVIDER: "ollama" });
   assert.equal(run.status, 78, run.stderr);
   const lines = run.stderr.split("\n").filter((l) => l.startsWith("OB_CONFIG"));
   assert.equal(lines.length, 2, run.stderr);
+});
+
+test("the start file exits with code 1 for an unknown OPEN_BRAIN_MODE", () => {
+  const run = runStart({ OPEN_BRAIN_MODE: "bogus" });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /OPEN_BRAIN_MODE must be stdio or http/);
 });
 
 /** Fake start functions. checkSchema runs the given steps in order. */

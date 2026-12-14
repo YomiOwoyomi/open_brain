@@ -12,8 +12,8 @@ import { parseHostList } from "./http.js";
 
 /**
  * Each variable that the server reads now or for the planned doors. The test
- * compares this list with the names in .env.example (TAILNET_IP is only for
- * the Compose file, so it is not here).
+ * compares this list with the names in .env.example. TAILNET_IP and
+ * POSTGRES_PASSWORD are only for the Compose file, so they are not here.
  */
 export const CONFIG_VARIABLES = [
   "DATABASE_URL",
@@ -111,12 +111,24 @@ export function checkHttpConfig(env: NodeJS.ProcessEnv = process.env): { config:
   }
 
   // The host list of the private door. The host check compares the host name
-  // only, so an entry with a port (for example name:8787) can never match.
+  // only (as URL.hostname gives it: lower case, IPv6 in brackets), so an entry
+  // with a port, or a bare IPv6 address, can never match.
   const privateAllowedHosts = parseHostList(env.PRIVATE_ALLOWED_HOSTS);
   if (privateAllowedHosts.length === 0) {
     missing("PRIVATE_ALLOWED_HOSTS", " (the host names that the private door accepts)");
-  } else if (privateAllowedHosts.some((h) => /:\d+$/.test(h) && !h.startsWith("["))) {
-    invalid("PRIVATE_ALLOWED_HOSTS must list host names with no port. Remove the :port part.");
+  } else {
+    for (const h of privateAllowedHosts) {
+      // Two or more colons and no brackets: a bare IPv6 address.
+      if (!h.startsWith("[") && (h.match(/:/g) ?? []).length >= 2) {
+        invalid("PRIVATE_ALLOWED_HOSTS must write an IPv6 address in brackets, for example [fd00::1].");
+        break;
+      }
+      // One colon after a name, or a colon after the closing bracket: a port.
+      if (/^\[[^\]]*\]:/.test(h) || (!h.startsWith("[") && h.includes(":"))) {
+        invalid("PRIVATE_ALLOWED_HOSTS must list host names with no port. Remove the :port part.");
+        break;
+      }
+    }
   }
 
   // The public door comes with task U2. Until then, "on" is refused, so the

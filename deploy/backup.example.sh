@@ -39,8 +39,11 @@ cd "$REPO_DIR"
 
 file="$DUMP_DIR/open_brain-$(date +%Y%m%d-%H%M%S).dump"
 # Write to a temporary name first, so a failed dump never looks complete.
+# A partial file holds real rows, so the trap removes it when the dump fails.
+trap 'rm -f "$file.tmp"' EXIT
 docker compose exec -T postgres pg_dump -U open_brain -d open_brain -Fc > "$file.tmp"
 mv "$file.tmp" "$file"
 
-# Remove the old dumps.
+# Remove the old dumps, and any partial file that an earlier run left.
 find "$DUMP_DIR" -name 'open_brain-*.dump' -type f -mtime +"$KEEP_DAYS" -delete
+find "$DUMP_DIR" -name 'open_brain-*.dump.tmp' -type f -delete

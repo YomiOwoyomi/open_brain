@@ -579,11 +579,6 @@ export async function getBrainStats(scopes: readonly string[]): Promise<{
 }
 
 /**
- * The count of valid rows whose embedding_model is not the active model
- * (NULL counts as another model). The vector search does not see these rows.
- * Task H1b prints this count in the start line of the server.
- */
-/**
  * The size of the vector column `thoughts.embedding` (G23), or null when the
  * column has no fixed size. For the pgvector type, the type modifier in the
  * catalog is the size: vector(768) has atttypmod 768.
@@ -596,6 +591,11 @@ export async function readVectorDims(): Promise<number | null> {
   return typeof dims === "number" && dims > 0 ? dims : null;
 }
 
+/**
+ * The count of valid rows whose embedding_model is not the active model
+ * (NULL counts as another model). The vector search does not see these rows.
+ * The HTTP mode prints this count in the start line and in /readyz.
+ */
 export async function countOtherModelRows(model: string): Promise<number> {
   const res = await getPool().query<{ n: string }>(
     "SELECT count(*)::text AS n FROM thoughts WHERE invalidated_at IS NULL AND embedding_model IS DISTINCT FROM $1",

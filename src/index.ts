@@ -13,7 +13,7 @@ import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerTools, STDIO, PRIVATE, NOOP_CONTEXT } from "./tools.js";
-import { startDoors, type RunningDoors } from "./http.js";
+import { startDoors, stderrJsonLog, type RunningDoors } from "./http.js";
 import { checkHttpConfig, formatProblem, runStartChecks, DEFAULT_START_DEPS, isConfigExit } from "./config.js";
 import { classifyError, docsLink } from "./errors.js";
 import { closePool } from "./db.js";
@@ -35,10 +35,6 @@ async function startStdio(): Promise<void> {
 /** The exit code for a configuration or schema fault (EX_CONFIG of sysexits.h). */
 const EXIT_CONFIG = 78;
 
-/** Write one JSON line to stderr. */
-function logLine(line: Record<string, unknown>): void {
-  process.stderr.write(`${JSON.stringify(line)}\n`);
-}
 
 async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
   // 1. The configuration check: one line for each problem, names only.
@@ -53,7 +49,7 @@ async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
   try {
     result = await runStartChecks(env, {
       ...DEFAULT_START_DEPS,
-      onRetry: (err, attempt) => logLine({ event: "start_retry", attempt, error_code: err.code }),
+      onRetry: (err, attempt) => stderrJsonLog({ event: "start_retry", attempt, error_code: err.code }),
     });
   } catch (err) {
     const ob = classifyError(err);
@@ -68,7 +64,7 @@ async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
   });
 
   // 4. The start line: no secret and no address.
-  logLine({
+  stderrJsonLog({
     event: "start",
     mode: "http",
     version: VERSION,
@@ -81,7 +77,7 @@ async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
   // The shutdown handler: close the listeners and the pool, then exit.
   // docker stop sends SIGTERM; Ctrl+C sends SIGINT.
   const shutdown = (signal: string) => {
-    logLine({ event: "shutdown", signal });
+    stderrJsonLog({ event: "shutdown", signal });
     doors.close().then(
       () => process.exit(0),
       () => process.exit(1),
