@@ -11,8 +11,9 @@
 // The app is built by hand on express(), not with createMcpExpressApp(),
 // because that helper runs express.json() before each other middleware
 // (Gate 1 item G1). The middleware order is:
+//   0. the request log (one JSON line for each request, also a rejected one),
 //   1. the host check (hostHeaderValidation of the SDK),
-//   2. GET /healthz,
+//   2. GET /healthz and GET /readyz,
 //   3. (public door, task U2: the limits and the sign-in),
 //   4. express.json() with a limit of 100 kb,
 //   5. the /mcp route.
@@ -24,8 +25,10 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
-import { registerTools, PRIVATE, type DoorProfile, type RequestContext } from "./tools.js";
-import { closePool } from "./db.js";
+import { registerTools, PRIVATE, type CallRecord, type DoorProfile, type RequestContext } from "./tools.js";
+import { closePool, checkSchemaVersion, countOtherModelRows } from "./db.js";
+import { embed, getEmbeddingModelName } from "./embeddings.js";
+import { classifyError, type ErrorCode } from "./errors.js";
 import { VERSION } from "./version.js";
 
 /** One JSON log line. The doors inject the function, so a test can read the lines. */
@@ -46,6 +49,115 @@ export interface DoorOptions {
   allowedHosts: readonly string[];
   /** The log function. Default: JSON lines on stderr. */
   log?: LogFn;
+  /** The checks of /readyz. Default: the real database and embedder. A test gives its own. */
+  readiness?: Readiness;
+}
+
+/** The three checks of /readyz. Each one throws when its part is not ready. */
+export interface Readiness {
+  /** One database query that also checks the schema version (OB_SCHEMA_OLD when it is old). */
+  database: () => Promise<unknown>;
+  /** One embedding call. */
+  embedding: () => Promise<unknown>;
+  /** The count of valid rows whose model is not the active model. */
+  otherModelRows: () => Promise<number>;
+}
+
+const DEFAULT_READINESS: Readiness = {
+  database: checkSchemaVersion,
+  embedding: () => embed("open brain readiness check"),
+  otherModelRows: () => countOtherModelRows(getEmbeddingModelName()),
+};
+
+/** The body of /readyz. */
+export type ReadinessResult =
+  | { status: "ready"; other_model_rows: number }
+  | { status: "not_ready"; failed: "database" | "schema" | "embedding"; error_code: ErrorCode };
+
+/** Run the checks in order and stop at the first that fails. */
+export async function checkReadiness(r: Readiness): Promise<ReadinessResult> {
+  try {
+    await r.database();
+  } catch (err) {
+    const ob = classifyError(err);
+    return { status: "not_ready", failed: ob.code === "OB_SCHEMA_OLD" ? "schema" : "database", error_code: ob.code };
+  }
+  try {
+    await r.embedding();
+  } catch (err) {
+    return { status: "not_ready", failed: "embedding", error_code: classifyError(err).code };
+  }
+  try {
+    return { status: "ready", other_model_rows: await r.otherModelRows() };
+  } catch (err) {
+    return { status: "not_ready", failed: "database", error_code: classifyError(err).code };
+  }
+}
+
+/** The maximum length of a rejected host name in the log. */
+const MAX_LOGGED_HOST = 255;
+
+/** The values of the MCP call of one request, for its log line. */
+interface CallInfo {
+  method: string | null;
+  tool: string | null;
+  record: CallRecord | null;
+}
+
+/** The host name of a Host header, as the SDK host check reads it, or null. */
+function hostnameOf(host: string | undefined): string | null {
+  if (!host) return null;
+  try {
+    return new URL(`http://${host}`).hostname;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The request log middleware. It gives each request an id, and it writes one
+ * JSON line when the response ends: door, method, tool, http_status, is_error,
+ * error_code, degraded and duration_ms. A line never has the note content,
+ * the query, the source value or a token.
+ */
+function requestLog(profile: DoorProfile, allowedHosts: readonly string[], log: LogFn) {
+  const hostVariable = profile.name === "public" ? "PUBLIC_ALLOWED_HOSTS" : "PRIVATE_ALLOWED_HOSTS";
+  return (req: Request, res: Response, next: NextFunction) => {
+    const started = process.hrtime.bigint();
+    const call: CallInfo = { method: null, tool: null, record: null };
+    res.locals.requestId = randomUUID();
+    res.locals.call = call;
+    let written = false;
+    // "close" comes after "finish", and also when the client goes away first.
+    res.once("close", () => {
+      if (written) return;
+      written = true;
+      const isCall = call.method === "tools/call";
+      const line: Record<string, unknown> = {
+        request_id: res.locals.requestId,
+        door: profile.name,
+        http_method: req.method,
+        path: req.path,
+        method: call.method,
+        tool: call.tool,
+        http_status: res.statusCode,
+        // A call that the wrapper did not record (for example invalid input,
+        // which the SDK rejects before the wrapper runs) counts as an error (G32).
+        is_error: isCall ? (call.record?.is_error ?? true) : null,
+        error_code: call.record?.error_code ?? null,
+        degraded: call.record?.degraded ?? false,
+        duration_ms: Number((process.hrtime.bigint() - started) / 1_000_000n),
+      };
+      // A rejected host: the name (cut to 255 characters) and the variable to change.
+      const hostname = hostnameOf(req.headers.host);
+      if (res.statusCode === 403 && (hostname === null || !allowedHosts.includes(hostname))) {
+        line.rejected_host = (req.headers.host ?? "").slice(0, MAX_LOGGED_HOST);
+        line.hint = `Add the host name to ${hostVariable} if it is correct.`;
+      }
+      log(line);
+    });
+    next();
+  };
 }
 
 /** A JSON-RPC error body with no id, as the SDK writes it. */
@@ -79,18 +191,31 @@ export function createDoorApp(options: DoorOptions): Express {
     throw new Error("The host list of the door is empty. Set PRIVATE_ALLOWED_HOSTS.");
   }
   const log = options.log ?? stderrJsonLog;
+  const readiness = options.readiness ?? DEFAULT_READINESS;
 
   const app = express();
   // The X-Powered-By header names the framework, which no client needs.
   app.disable("x-powered-by");
 
-  // 1. The host check runs first, so each route (also /healthz) needs a
-  //    permitted Host header. This blocks DNS rebinding from a web page.
+  // 0. The request log (task H1c). It runs before the host check, so a
+  //    rejected host also gets a line.
+  app.use(requestLog(profile, allowedHosts, log));
+
+  // 1. The host check, so each route (also /healthz) needs a permitted Host
+  //    header. This blocks DNS rebinding from a web page.
   app.use(hostHeaderValidation(allowedHosts));
 
   // 2. The liveness check. It does not call the database.
   app.get("/healthz", (_req, res) => {
     res.json({ status: "ok", version: VERSION });
+  });
+
+  // 2b. The readiness check of the private door: the database and its schema,
+  //     and one embedding call. The public door has no /readyz.
+  app.get("/readyz", (_req, res) => {
+    void checkReadiness(readiness).then((result) => {
+      res.status(result.status === "ready" ? 200 : 503).json(result);
+    });
   });
 
   // 4. The body parser. It reads only a JSON content type, so a POST with
@@ -143,11 +268,27 @@ async function handleMcpPost(req: Request, res: Response, profile: DoorProfile, 
     return;
   }
 
-  const requestId = randomUUID();
+  // The request log middleware made the id and the call values.
+  const requestId = res.locals.requestId as string;
+  const call = res.locals.call as CallInfo;
+  // The method and the tool name for the log line. A tool name that is not in
+  // the profile is written as "unknown", so a client can not put text of its
+  // choice into the log.
+  const body = req.body as { method?: unknown; params?: { name?: unknown } } | undefined;
+  if (typeof body?.method === "string") {
+    call.method = body.method.slice(0, 64);
+    if (body.method === "tools/call") {
+      const name = body.params?.name;
+      call.tool = typeof name === "string" && (profile.tools as readonly string[]).includes(name) ? name : "unknown";
+    }
+  }
+
   const ctx: RequestContext = {
     requestId,
-    // Task H1c keeps the record for the request log line.
-    record() {},
+    // The wrapper of the tool records the result for the log line.
+    record(result) {
+      call.record = result;
+    },
     // An error detail line or a degraded-search line, as JSON with the request id (G36).
     log(entry) {
       log({ request_id: requestId, door: profile.name, ...entry });
@@ -195,6 +336,8 @@ export interface DoorsConfig {
   /** The private door: all 5 tools, on the tailnet. */
   private: { port: number; host: string; allowedHosts: readonly string[] };
   log?: LogFn;
+  /** The checks of /readyz (tests only). Default: the real database and embedder. */
+  readiness?: Readiness;
 }
 
 export interface RunningDoors {
@@ -210,7 +353,7 @@ export interface RunningDoors {
  */
 export async function startDoors(config: DoorsConfig): Promise<RunningDoors> {
   // The private door always uses the PRIVATE profile (G20): no caller can give it another one.
-  const app = createDoorApp({ profile: PRIVATE, allowedHosts: config.private.allowedHosts, log: config.log });
+  const app = createDoorApp({ profile: PRIVATE, allowedHosts: config.private.allowedHosts, log: config.log, readiness: config.readiness });
   const server = await listen(app, config.private.port, config.private.host);
   let closing: Promise<void> | null = null;
   return {

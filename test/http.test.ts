@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createDoorApp, startDoors, parseHostList, type RunningDoors } from "../src/http.js";
+import { createDoorApp, startDoors, parseHostList, type RunningDoors, type Readiness } from "../src/http.js";
+import { ObError } from "../src/errors.js";
 import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, STDIO } from "../src/tools.js";
 import { closePool, setPoolMax, DEFAULT_POOL_MAX } from "../src/db.js";
 import { VERSION } from "../src/version.js";
@@ -28,10 +29,14 @@ const INITIALIZE = {
 };
 
 /** Start the private door for one test. The caller closes it. */
-async function startTestDoor(lines: Array<Record<string, unknown>> = []): Promise<{ doors: RunningDoors; url: string }> {
+async function startTestDoor(
+  lines: Array<Record<string, unknown>> = [],
+  readiness?: Readiness,
+): Promise<{ doors: RunningDoors; url: string }> {
   const doors = await startDoors({
     private: { port: 0, host: "127.0.0.1", allowedHosts: ["127.0.0.1"] },
     log: (line) => lines.push(line),
+    readiness,
   });
   return { doors, url: `http://127.0.0.1:${doors.ports.private}` };
 }
@@ -243,4 +248,184 @@ test("close() closes the listener and the pool, and a second call waits for the 
   await assert.rejects(fetch(`${url}/healthz`));
   // closePool() ran: a new setPoolMax call is permitted again.
   setPoolMax(DEFAULT_POOL_MAX);
+});
+
+// Task H1c: the request log and /readyz.
+
+/** Wait until the log has n lines: a line is written when the response closes. */
+async function waitForLines(lines: unknown[], n: number): Promise<void> {
+  for (let i = 0; i < 100 && lines.length < n; i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+/** Run fn with EMBEDDING_PROVIDER set to value, then restore it. */
+async function withProvider<T>(value: string, fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.EMBEDDING_PROVIDER;
+  process.env.EMBEDDING_PROVIDER = value;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.EMBEDDING_PROVIDER;
+    else process.env.EMBEDDING_PROVIDER = saved;
+  }
+}
+
+test("the log line of a capture has the tool name, is_error false and no content", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const client = await connectClient(url);
+    const secret = "the alarm code is 4711-private";
+    const r = await withProvider("stub", () =>
+      client.callTool({ name: "capture_thought", arguments: { content: secret, scope: "house", source: "probe-source" } }),
+    );
+    assert.notEqual(r.isError, true);
+    await client.close();
+    await waitForLines(lines, 1);
+    const callLines = lines.filter((l) => l.method === "tools/call");
+    assert.equal(callLines.length, 1);
+    const line = callLines[0];
+    assert.equal(line.tool, "capture_thought");
+    assert.equal(line.is_error, false);
+    assert.equal(line.error_code, null);
+    assert.equal(line.degraded, false);
+    assert.equal(line.http_status, 200);
+    assert.equal(typeof line.duration_ms, "number");
+    const all = JSON.stringify(lines);
+    assert.doesNotMatch(all, /4711|probe-source/);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("a capture with 8193 characters writes is_error true, though the wrapper never ran (G32)", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const client = await connectClient(url);
+    const r = await client.callTool({ name: "capture_thought", arguments: { content: "x".repeat(8193), scope: "house" } });
+    assert.equal(r.isError, true);
+    await client.close();
+    await waitForLines(lines, 1);
+    const line = lines.find((l) => l.method === "tools/call");
+    assert.equal(line?.tool, "capture_thought");
+    assert.equal(line?.is_error, true);
+    assert.equal(line?.error_code, null);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("a call of a tool name that is not in the profile is logged as unknown", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "drop table thoughts", arguments: {} } };
+    await (await post(url, JSON.stringify(body))).text();
+    await waitForLines(lines, 1);
+    const line = lines.find((l) => l.method === "tools/call");
+    assert.equal(line?.tool, "unknown");
+    assert.equal(line?.is_error, true);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("a request with no JSON-RPC message has method and tool null, and the error detail line has the same request_id", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    await (await fetch(`${url}/healthz`)).text();
+    await (await fetch(`${url}/mcp`)).text();
+    await waitForLines(lines, 2);
+    for (const line of lines) {
+      assert.equal(line.method, null);
+      assert.equal(line.tool, null);
+      assert.equal(line.is_error, null);
+      assert.match(String(line.request_id), /^[0-9a-f-]{36}$/);
+    }
+    assert.deepEqual(lines.map((l) => l.http_status).sort(), [200, 405]);
+
+    // A tool error: the detail line and the request line share the id.
+    lines.length = 0;
+    const client = await connectClient(url);
+    await withProvider("not-a-provider", () => client.callTool({ name: "capture_thought", arguments: { content: "x", scope: "house" } }));
+    await client.close();
+    await waitForLines(lines, 2);
+    const detail = lines.find((l) => l.event === "tool_error");
+    const request = lines.find((l) => l.method === "tools/call");
+    assert.ok(detail && request);
+    assert.equal(detail.request_id, request.request_id);
+    assert.equal(request.error_code, "OB_CONFIG_INVALID");
+  } finally {
+    await doors.close();
+  }
+});
+
+test("a rejected host is logged with the name, cut at 255 characters, and the variable to change", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    // A long host name: fetch sends Host from the URL, so the test uses a raw request.
+    const { request } = await import("node:http");
+    const long = `${"a".repeat(300)}.example`;
+    await new Promise<void>((resolve, reject) => {
+      const req = request(`${url}/healthz`, { headers: { host: long } }, (res) => {
+        res.resume();
+        res.on("end", resolve);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    await waitForLines(lines, 1);
+    assert.equal(lines[0].http_status, 403);
+    assert.equal(String(lines[0].rejected_host).length, 255);
+    assert.match(String(lines[0].hint), /PRIVATE_ALLOWED_HOSTS/);
+  } finally {
+    await doors.close();
+  }
+});
+
+test("/readyz answers ready with the model count, and 503 with the failed check", async () => {
+  const ok: Readiness = { database: async () => 1, embedding: async () => [0], otherModelRows: async () => 3 };
+  const cases: Array<[Readiness, number, Record<string, unknown>]> = [
+    [ok, 200, { status: "ready", other_model_rows: 3 }],
+    [
+      { ...ok, embedding: async () => Promise.reject(new ObError("OB_EMBEDDING_UNAVAILABLE", "down")) },
+      503,
+      { status: "not_ready", failed: "embedding", error_code: "OB_EMBEDDING_UNAVAILABLE" },
+    ],
+    [
+      { ...ok, database: async () => Promise.reject(new ObError("OB_SCHEMA_OLD", "old")) },
+      503,
+      { status: "not_ready", failed: "schema", error_code: "OB_SCHEMA_OLD" },
+    ],
+    [
+      { ...ok, database: async () => Promise.reject(Object.assign(new Error("refused"), { code: "ECONNREFUSED" })) },
+      503,
+      { status: "not_ready", failed: "database", error_code: "OB_DB_UNAVAILABLE" },
+    ],
+  ];
+  for (const [readiness, status, body] of cases) {
+    const { doors, url } = await startTestDoor([], readiness);
+    try {
+      const res = await fetch(`${url}/readyz`);
+      assert.equal(res.status, status);
+      assert.deepEqual(await res.json(), body);
+    } finally {
+      await doors.close();
+    }
+  }
+});
+
+test("/readyz with the real checks answers ready on the test database", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  const { doors, url } = await startTestDoor();
+  try {
+    const res = await withProvider("stub", () => fetch(`${url}/readyz`));
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: "ready", other_model_rows: 0 });
+  } finally {
+    await doors.close();
+  }
 });
