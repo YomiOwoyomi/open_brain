@@ -201,7 +201,7 @@ Tests for S0b: the 5 token checks and the subject middleware (G2), with tokens t
 1. `npm run build` and `npm test` pass in CI on the fork.
 2. A search for `20x25x1` with `scope: house` returns the furnace filter fact first.
 3. A search with `scope: work` returns zero house facts. A search with no `scope` is rejected.
-4. All 5 tools work from Claude Code and from Claude Desktop, and one client that is not a Claude client (Cursor) lists the 5 tools and completes one search.
+4. All 5 tools work from Claude Code and from the Code tab of Claude Desktop, and one client that is not a Claude client (Cursor) lists the 5 tools and completes one search. Claude Desktop chat is a best-effort check (G34).
 5. A request to port 8787 on the LAN address gets no connection.
 6. After a power cycle of the home server, the private door answers with no manual work.
 7. A second run of the migration gives no error.
@@ -395,6 +395,22 @@ Notes for later tasks:
 - G30. The full-text index (later, at a larger size). The text list joins the substring match and the full-text match with OR, so Postgres reads the table in sequence and does not use the GIN index. At a larger size, split the text list into two queries and merge them in code.
 - G31. Numbers inside longer numbers (later). A part token matches inside a longer string, so `100` also matches `1000`, and each substring match goes before each vector match. A year in a question can push better results down. The owner deferred a match at token boundaries.
 - G32. Validation errors on the public door (task H1c). A validation error comes from the SDK before the wrapper runs. On the public door it shows the SDK text, not "Error: the request failed.", and `ctx.record` gets no call. H1c decides whether this is acceptable, records `is_error: true` for such a call (as the request-log item says), and adds a test.
+
+### Gate 1 re-check for Phase 1 (solutions-architect, 2026-12-14)
+
+Before PR 3 started, a short Gate 1 checked the Phase 1 tasks against `main` at `218e1fd`. It gave PASS WITH CHANGES, with no Critical finding. The owner chose to start PR 3 before the S0b run; no Phase 1 task depends on S0b. The owner approved each item below. These items are later than the lists above, and they apply where an item above disagrees.
+
+- G33. Direct `express` (High; task H1a). H1a adds `express ^5.2.1` as a dependency and `@types/express` as a dev dependency in `package.json` and `package-lock.json`. `jose` and `express-rate-limit` wait for U1 and U2.
+- G34. Phase 1 criterion 4 (High; owner decision). Criterion 4 names Claude Code and the Code tab of Claude Desktop, and one client that is not a Claude client (Cursor). Claude Desktop chat through `mcp-remote` is a best-effort check, not a criterion (G19 stays).
+- G35. SDK version (Medium; owner decision). PR 3 stays on SDK 1.27.1. An upgrade is a later task with its own commit, and it runs the strict-schema proof of P2b again. The G16 test of H1a is: a `POST /mcp` with an `mcp-method` header and a body that is not `initialize` gets a `4xx`, then a normal `initialize` on the same door succeeds.
+- G36. Log function in the context (Medium; tasks H1a and H1c, replaces the open part of G21). `src/tools.ts` is in the files of H1a and H1c. `RequestContext` gets a `log` member. The error detail line and the degraded-search line go through it. On a door, the line is JSON with `request_id`. `NOOP_CONTEXT` (stdio) keeps the plain stderr line. Test: the error detail line of a door is JSON with `request_id`.
+- G37. Pool size for the parallel test (Medium; task H1a, replaces G26). The test of 10 parallel calls runs with a pool size that the test sets, so a queue wait can not fail it on a slow runner.
+- G38. Files and checks of H1b and H1c (Medium). H1b also changes `src/db.ts`: a new function reads the size of the vector column (G23). `/readyz` (H1c) uses `checkSchemaVersion()` (G5) and `countOtherModelRows()`, not a check of the `scope` column. The message "the database has no scope column" in the DX item "Schema check at start" is replaced by the version message of `checkSchemaVersion()`.
+- G39. Start retry (Medium; task H1b). The start retry loop retries `OB_DB_UNAVAILABLE` only. Each other database error (for example a wrong password, 28P01, or a missing database, 3D000, which give `OB_INTERNAL`) exits with code 1 at once and prints its code. Test: an `OB_INTERNAL` start error does not retry.
+- G40. Multi-stage image (Low; task H2, adds to G27). `"prepare": "npm run build"` makes `npm ci --omit=dev` fail, because `tsc` is a dev dependency. The Dockerfile builds in one stage and copies to a runtime stage that keeps `package.json`, `dist/`, `scripts/`, `migrations/`, `schema.sql`, `schema-ollama.sql` and the production dependencies.
+- G41. The `.env.example` test (Low; task H1b). The set-equality test reads the names in comment lines too, and excludes `TAILNET_IP`, which only Compose reads.
+- G42. One version value (Low; task H1a). The `McpServer` and `/healthz` read the version from `package.json`. `src/index.ts` has no hard-coded version.
+- G43. The spike branch (note). `spike/phase-0-reach` is behind `main`, and its diff deletes about 3,700 lines of tests. Do not merge or cherry-pick from it. `src/auth.ts` comes in with U1.
 
 ## Review record
 
