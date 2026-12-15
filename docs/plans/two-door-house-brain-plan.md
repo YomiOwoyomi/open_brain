@@ -412,6 +412,14 @@ Before PR 3 started, a short Gate 1 checked the Phase 1 tasks against `main` at 
 - G42. One version value (Low; task H1a). The `McpServer` and `/healthz` read the version from `package.json`. `src/index.ts` has no hard-coded version.
 - G43. The spike branch (note). `spike/phase-0-reach` is behind `main`, and its diff deletes about 3,700 lines of tests. Do not merge or cherry-pick from it. `src/auth.ts` comes in with U1.
 
+### PR 3 result and notes for later tasks (review, test-analyst and Gate 2, 2026-12-14)
+
+PR 3 (`feat/private-door`) holds H1a to H4, one /review fix commit, one test-analyst commit and one Gate 2 commit. Gate 2 gave PASS WITH CHANGES, with no Critical and no High finding. The owner approved each change below.
+
+- G44. Public door work for U2 (task U2). `PUBLIC_DOOR=on` gives `OB_CONFIG_INVALID` and `createDoorApp` refuses a public profile until U2. U2 removes both refusals, adds the 5 missing-OAuth problem lines and checks `PUBLIC_PORT`, `PUBLIC_RATE_LIMIT` and `PUBLIC_ALLOWED_HOSTS`.
+- G45. Facts and changes from PR 3. (a) SDK 1.27.1 does not read `mcp-method`, and it answers a stateless `tools/list` with 200; it answers 400 only for an unsupported `mcp-protocol-version`. The 0a cause of the 400 is probable, not proven (G16, G35). (b) The /review found a CRITICAL: `Content-Type: text/plain; x=application/json` skipped the parser but passed the SDK check. The door returns 415 unless the body was parsed as JSON, and 403 for each request with an `Origin` header. (c) /readyz keeps the embedding check for 30 seconds. (d) `PRIVATE_LISTEN_HOST` (default `127.0.0.1`) and the Compose-only `POSTGRES_PASSWORD` are new. (e) The owner declined a drain on SIGTERM, a redaction of key-like text and another restart policy for exit 78.
+- Owner check for criterion 4 (M1): connect Cursor and the Code tab, then search `docker compose logs open_brain` for `rejected_origin`. If one appears, a follow-up adds an allow list for that Origin value.
+
 ## Review record
 
 ### Phase 1: CEO review (mode: SELECTIVE EXPANSION, via /autoplan)
