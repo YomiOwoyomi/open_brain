@@ -8,7 +8,6 @@
 import { resolveDatabaseUrl, checkSchemaVersion, readVectorDims, countOtherModelRows } from "./db.js";
 import { resolveProvider, getEmbeddingDims, getEmbeddingModelName, type Provider } from "./embeddings.js";
 import { ObError, classifyError, docsLink } from "./errors.js";
-import { parseHostList } from "./http.js";
 
 /**
  * Each variable that the server reads now or for the planned doors. The test
@@ -24,6 +23,7 @@ export const CONFIG_VARIABLES = [
   "GEMINI_API_KEY",
   "OPENAI_API_KEY",
   "PRIVATE_PORT",
+  "PRIVATE_LISTEN_HOST",
   "PRIVATE_ALLOWED_HOSTS",
   "PUBLIC_DOOR",
   "PUBLIC_PORT",
@@ -37,6 +37,40 @@ export const CONFIG_VARIABLES = [
   "TEST_DATABASE_URL",
 ] as const;
 
+/**
+ * Clean a host list: trim each name, change it to lower case (URL.hostname,
+ * which the host check compares, is lower case), drop the empty ones.
+ */
+export function parseHostList(value: string | readonly string[] | undefined): string[] {
+  const items = typeof value === "string" ? value.split(",") : (value ?? []);
+  return items
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h !== "")
+    .map(normalizeBracketedHost);
+}
+
+/**
+ * Write a bracketed IPv6 entry in the short form that URL.hostname gives
+ * (for example [fd00:0:0::1] becomes [fd00::1]), so that it can match. Any
+ * other entry, or one that URL can not read, stays as it is.
+ */
+function normalizeBracketedHost(h: string): string {
+  if (!/^\[[^\]]*\]$/.test(h)) return h;
+  try {
+    return new URL(`http://${h}`).hostname;
+  } catch {
+    return h;
+  }
+}
+
+/**
+ * The default listen address of the private door (Gate 2 item L1): loopback
+ * only, so a start outside Docker does not open the door on the LAN. The
+ * Compose file sets 0.0.0.0 in the container and publishes the port on
+ * TAILNET_IP only.
+ */
+export const DEFAULT_PRIVATE_LISTEN_HOST = "127.0.0.1";
+
 /** The default port of the private door. */
 export const DEFAULT_PRIVATE_PORT = 8787;
 
@@ -49,6 +83,8 @@ export interface ConfigProblem {
 /** The checked configuration of the HTTP mode. */
 export interface HttpConfig {
   privatePort: number;
+  /** The address that the private door listens on. Default 127.0.0.1; Compose sets 0.0.0.0. */
+  privateListenHost: string;
   privateAllowedHosts: string[];
   provider: Provider;
 }
@@ -110,6 +146,10 @@ export function checkHttpConfig(env: NodeJS.ProcessEnv = process.env): { config:
     }
   }
 
+  // The listen address of the private door. Any address that Node can bind is
+  // permitted; a wrong one fails at listen() with a clear error.
+  const privateListenHost = (env.PRIVATE_LISTEN_HOST ?? "").trim() || DEFAULT_PRIVATE_LISTEN_HOST;
+
   // The host list of the private door. The host check compares the host name
   // only (as URL.hostname gives it: lower case, IPv6 in brackets), so an entry
   // with a port, or a bare IPv6 address, can never match.
@@ -141,7 +181,7 @@ export function checkHttpConfig(env: NodeJS.ProcessEnv = process.env): { config:
   }
 
   if (problems.length > 0 || provider === null) return { config: null, problems };
-  return { config: { privatePort, privateAllowedHosts, provider }, problems };
+  return { config: { privatePort, privateListenHost, privateAllowedHosts, provider }, problems };
 }
 
 /** The functions that the start checks use. A test gives its own. */

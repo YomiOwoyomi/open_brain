@@ -19,13 +19,6 @@ import { classifyError, docsLink } from "./errors.js";
 import { closePool } from "./db.js";
 import { VERSION } from "./version.js";
 
-/**
- * The address that the private door listens on. In the container it is each
- * interface of the container. The Compose file publishes the port on the
- * tailnet address only (TAILNET_IP), so the port is not open on the LAN.
- */
-const LISTEN_HOST = "0.0.0.0";
-
 async function startStdio(): Promise<void> {
   const server = new McpServer({ name: "open-brain", version: VERSION });
   registerTools(server, STDIO, NOOP_CONTEXT);
@@ -60,7 +53,7 @@ async function startHttp(env: NodeJS.ProcessEnv): Promise<void> {
 
   // 3. The listeners.
   const doors: RunningDoors = await startDoors({
-    private: { port: config.privatePort, host: LISTEN_HOST, allowedHosts: config.privateAllowedHosts },
+    private: { port: config.privatePort, host: config.privateListenHost, allowedHosts: config.privateAllowedHosts },
   });
 
   // 4. The start line: no secret and no address.
@@ -91,7 +84,10 @@ async function main(): Promise<void> {
   const mode = process.env.OPEN_BRAIN_MODE?.trim() || "stdio";
   if (mode === "stdio") return startStdio();
   if (mode === "http") return startHttp(process.env);
-  throw new Error(`OPEN_BRAIN_MODE must be stdio or http, not ${JSON.stringify(mode)}.`);
+  // An unknown mode is a configuration fault (Gate 2 item L3): one problem line, exit 78.
+  // The line names the variable, not its value.
+  console.error(formatProblem({ code: "OB_CONFIG_INVALID", message: "OPEN_BRAIN_MODE must be stdio or http." }));
+  process.exit(EXIT_CONFIG);
 }
 
 main().catch((err) => {

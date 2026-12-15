@@ -42,7 +42,10 @@ function problemsOf(env: NodeJS.ProcessEnv): string[] {
 test("a valid environment gives a config and no problem", () => {
   const { config, problems } = checkHttpConfig(VALID);
   assert.deepEqual(problems, []);
-  assert.deepEqual(config, { privatePort: 8787, privateAllowedHosts: ["brain.example"], provider: "ollama" });
+  assert.deepEqual(config, { privatePort: 8787, privateListenHost: "127.0.0.1", privateAllowedHosts: ["brain.example"], provider: "ollama" });
+  // Gate 2 item L1: the listen address can be set, and a blank value keeps the default.
+  assert.equal(checkHttpConfig({ ...VALID, PRIVATE_LISTEN_HOST: " 0.0.0.0 " }).config?.privateListenHost, "0.0.0.0");
+  assert.equal(checkHttpConfig({ ...VALID, PRIVATE_LISTEN_HOST: "  " }).config?.privateListenHost, "127.0.0.1");
 });
 
 test("two absent variables give two problem lines in the documented form", () => {
@@ -124,10 +127,11 @@ test("the start file exits with code 78 and one line for each problem", () => {
   assert.equal(lines.length, 2, run.stderr);
 });
 
-test("the start file exits with code 1 for an unknown OPEN_BRAIN_MODE", () => {
+test("the start file exits with code 78 and OB_CONFIG_INVALID for an unknown OPEN_BRAIN_MODE", () => {
   const run = runStart({ OPEN_BRAIN_MODE: "bogus" });
-  assert.equal(run.status, 1, run.stderr);
-  assert.match(run.stderr, /OPEN_BRAIN_MODE must be stdio or http/);
+  assert.equal(run.status, 78, run.stderr);
+  assert.match(run.stderr, /^OB_CONFIG_INVALID: OPEN_BRAIN_MODE must be stdio or http\. See docs\/errors\.md#ob_config_invalid$/m);
+  assert.doesNotMatch(run.stderr, /bogus/);
 });
 
 /** Fake start functions. checkSchema runs the given steps in order. */

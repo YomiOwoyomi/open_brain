@@ -179,7 +179,7 @@ The private door is one HTTP server on your tailnet. All your clients use the sa
 
 **WARNING:** The private door has no sign-in. Each device on your tailnet can read and change your notes. Add a Tailscale ACL that permits port 8787 only from your own devices.
 
-**CAUTION:** Do not run the HTTP mode outside Docker on a machine with a public network. Outside Docker, the door listens on each interface of the machine. In Docker, the Compose file publishes the port on `TAILNET_IP` only.
+**CAUTION:** Outside Docker, do not set `PRIVATE_LISTEN_HOST` to an address that another network can reach. The door has no sign-in, and the host check is not access control. The default `127.0.0.1` opens the door to this machine only. In Docker, the Compose file sets `0.0.0.0` in the container and publishes the port on `TAILNET_IP` only.
 
 ### First five minutes
 
@@ -246,7 +246,7 @@ Do these checks in order:
 4. Run `curl http://<tailnet-ip>:8787/readyz`. The door keeps the result of the embedding check for 30 seconds, so after a fix, wait 30 seconds before you check again. The body names the failed check:
    - `embedding`: the model is not pulled. Run `docker compose exec ollama ollama pull nomic-embed-text`.
    - `schema`: the migration is not applied. Run `docker compose run --rm open_brain npm run migrate`.
-   - `database`: Postgres does not run. Run `docker compose ps` and `docker compose logs postgres`.
+   - `database`: Postgres does not run. Run `docker compose ps` and `docker compose logs postgres`. Make sure that `POSTGRES_PASSWORD` has letters and digits only.
 5. Read the log: `docker compose logs open_brain`. Each request has one JSON line. A start error has a code: see [docs/errors.md](docs/errors.md).
 
 ### Deploy a new version

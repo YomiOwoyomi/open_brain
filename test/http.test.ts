@@ -569,3 +569,19 @@ test("an unsupported charset or encoding gets 415, not 500, and its log line has
     await doors.close();
   }
 });
+
+// Gate 2 item L2: the log writes only known MCP method names.
+
+test("a method name that is not a known MCP method is logged as unknown", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const body = { jsonrpc: "2.0", id: 1, method: `x${"y".repeat(99)}`, params: {} };
+    await (await post(url, JSON.stringify(body))).text();
+    await waitFor(() => lines.length >= 1);
+    assert.equal(lines[0].method, "unknown");
+    assert.doesNotMatch(JSON.stringify(lines), /yyyy/);
+  } finally {
+    await doors.close();
+  }
+});

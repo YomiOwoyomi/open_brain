@@ -31,6 +31,11 @@ import { closePool, checkSchemaVersion, countOtherModelRows } from "./db.js";
 import { embed, getEmbeddingModelName } from "./embeddings.js";
 import { classifyError, type ErrorCode } from "./errors.js";
 import { VERSION } from "./version.js";
+import { parseHostList } from "./config.js";
+
+// parseHostList is in src/config.ts (the configuration check uses it with no
+// load of Express). The tests import it from here too.
+export { parseHostList };
 
 /** One JSON log line. The doors inject the function, so a test can read the lines. */
 export type LogFn = (line: Record<string, unknown>) => void;
@@ -113,6 +118,25 @@ export async function checkReadiness(r: Readiness): Promise<ReadinessResult> {
   }
 }
 
+/** The MCP method names that the request log writes as they are. Each other name is "unknown". */
+const KNOWN_METHODS: ReadonlySet<string> = new Set([
+  "initialize",
+  "ping",
+  "tools/list",
+  "tools/call",
+  "resources/list",
+  "resources/templates/list",
+  "resources/read",
+  "prompts/list",
+  "prompts/get",
+  "logging/setLevel",
+  "completion/complete",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "notifications/progress",
+  "notifications/roots/list_changed",
+]);
+
 /** The maximum length of a rejected host name in the log. */
 const MAX_LOGGED_HOST = 255;
 /** The maximum length of the request path in the log. */
@@ -190,32 +214,6 @@ function requestLog(profile: DoorProfile, allowedHosts: readonly string[], log: 
 /** A JSON-RPC error body with no id, as the SDK writes it. */
 function jsonRpcError(code: number, message: string) {
   return { jsonrpc: "2.0", error: { code, message }, id: null };
-}
-
-/**
- * Clean a host list: trim each name, change it to lower case (URL.hostname,
- * which the host check compares, is lower case), drop the empty ones.
- */
-export function parseHostList(value: string | readonly string[] | undefined): string[] {
-  const items = typeof value === "string" ? value.split(",") : (value ?? []);
-  return items
-    .map((h) => h.trim().toLowerCase())
-    .filter((h) => h !== "")
-    .map(normalizeBracketedHost);
-}
-
-/**
- * Write a bracketed IPv6 entry in the short form that URL.hostname gives
- * (for example [fd00:0:0::1] becomes [fd00::1]), so that it can match. Any
- * other entry, or one that URL can not read, stays as it is.
- */
-function normalizeBracketedHost(h: string): string {
-  if (!/^\[[^\]]*\]$/.test(h)) return h;
-  try {
-    return new URL(`http://${h}`).hostname;
-  } catch {
-    return h;
-  }
 }
 
 /**
@@ -361,7 +359,9 @@ async function handleMcpPost(req: Request, res: Response, profile: DoorProfile, 
   // choice into the log.
   const body = req.body as { method?: unknown; params?: { name?: unknown } } | undefined;
   if (typeof body?.method === "string") {
-    call.method = body.method.slice(0, 64);
+    // Only a known MCP method name goes into the log (Gate 2 item L2), so a
+    // client can not put text of its choice into the log.
+    call.method = KNOWN_METHODS.has(body.method) ? body.method : "unknown";
     if (body.method === "tools/call") {
       const name = body.params?.name;
       call.tool = typeof name === "string" && (profile.tools as readonly string[]).includes(name) ? name : "unknown";

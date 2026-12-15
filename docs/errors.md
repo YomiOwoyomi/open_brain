@@ -62,6 +62,8 @@ The server can not reach the database.
 
 Fix: make sure that Postgres runs and that `DATABASE_URL` is correct.
 
+With Docker Compose, `POSTGRES_PASSWORD` must have letters and digits only. The Compose file puts it into `DATABASE_URL` as it is, so a character such as `@`, `/` or `:` breaks the address, and the start stops with a misleading error. `POSTGRES_PASSWORD` applies only when the `pgdata` volume is made the first time.
+
 For a capture, the result is unknown: the connection can break after the row was stored. Run `list_recent` before you try again, so that the fact is not stored two times.
 
 ## OB_SUPERSEDE_NOT_FOUND

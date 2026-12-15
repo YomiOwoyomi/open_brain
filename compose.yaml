@@ -62,6 +62,8 @@ services:
       OPEN_BRAIN_MODE: http
       # The port inside the container is fixed, because the published ports are fixed.
       PRIVATE_PORT: "8787"
+      # Each interface of the container; the ports below limit where the host publishes it.
+      PRIVATE_LISTEN_HOST: "0.0.0.0"
       # The database and Ollama are on the Compose network. The password must
       # have letters and digits only, because it is put into this URL as it is.
       DATABASE_URL: postgresql://open_brain:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/open_brain
