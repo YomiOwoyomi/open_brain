@@ -136,19 +136,41 @@ test("a lost connection in a supersede gives OB_DB_UNAVAILABLE, the result is un
 
 test("2000 work rows and 3 house rows with stale statistics: the index alone loses house rows, and a house search returns all 3", opts, async () => {
   await prepareTestDatabase();
-  // Random vectors, made in SQL. g*0 ties each array to its row, so each row gets its own vector.
+  // The vectors are placed so that the HNSW result does not depend on chance.
+  // Before, each row had a random vector, and in some runs the index found all
+  // 3 house rows by chance, so the precondition below failed (a flaky test).
+  //   - Each of the 2000 rows is the query vector plus a small random change,
+  //     so these rows are the nearest neighbors of the query.
+  //   - The 3 house rows are the negative of the query vector: the farthest
+  //     points (cosine distance 2). The index scan (ef_search 40 candidates)
+  //     never reaches them, but an exact scan finds them.
+  // g*0 ties each array to its row, so each row gets its own small change.
+  const query = stubEmbedding("???");
+  const queryText = `{${query.join(",")}}`;
   // The rows start as house, and ANALYZE records that house is common.
-  await sql(`INSERT INTO thoughts (content, embedding, scope, embedding_model)
-    SELECT 'note ' || g,
-           ('[' || array_to_string(ARRAY(SELECT random() - 0.5 + g * 0 FROM generate_series(1, 768)), ',') || ']')::vector,
-           'house', 'stub'
-    FROM generate_series(1, 2000) AS g`);
+  await sql(
+    `INSERT INTO thoughts (content, embedding, scope, embedding_model)
+     SELECT 'note ' || g,
+            (SELECT array_agg(q.v + (random() - 0.5) * 0.02 + g * 0 ORDER BY q.i)
+               FROM unnest($1::float8[]) WITH ORDINALITY AS q(v, i))::vector,
+            'house', 'stub'
+     FROM generate_series(1, 2000) AS g`,
+    [queryText],
+  );
   await sql("ANALYZE thoughts");
   // Then almost all rows move to work. The statistics are now stale (as after a bulk change
   // before autovacuum runs), so the planner expects many house rows and picks the HNSW index.
   await sql("UPDATE thoughts SET scope = 'work'");
-  const house = await insertRows([{ content: "house a" }, { content: "house b" }, { content: "house c" }]);
-  const args = [`[${stubEmbedding("???").join(",")}]`, ["house"], "stub", 20];
+  const far = `[${query.map((v) => -v).join(",")}]`;
+  const house: string[] = [];
+  for (const content of ["house a", "house b", "house c"]) {
+    const res = await sql<{ id: string }>(
+      "INSERT INTO thoughts (content, embedding, scope, embedding_model) VALUES ($1, $2::vector, 'house', 'stub') RETURNING id",
+      [content, far],
+    );
+    house.push(res[0].id);
+  }
+  const args = [`[${query.join(",")}]`, ["house"], "stub", 20];
   // Precondition: with index scans on, the planner uses HNSW, which filters after its scan.
   const plan = (await sql<{ "QUERY PLAN": string }>(`EXPLAIN ${RAW_VECTOR_QUERY}`, args)).map((r) => r["QUERY PLAN"]).join("\n");
   assert.match(plan, /thoughts_embedding_idx/, "precondition: the planner must use the HNSW index");
