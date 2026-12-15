@@ -35,6 +35,18 @@ async function sql<T extends pg.QueryResultRow>(text: string, params: unknown[] 
 }
 
 /** Insert rows with the stub vector of each text, and return their ids in order. */
+/** Run the setup statements and then one query in the same connection, so a SET applies to the query. */
+async function sqlInOneSession<T extends pg.QueryResultRow>(setup: string[], text: string, params: unknown[] = []): Promise<T[]> {
+  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
+  await client.connect();
+  try {
+    for (const statement of setup) await client.query(statement);
+    return (await client.query<T>(text, params)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
 async function insertRows(rows: Array<{ content: string; scope?: string }>): Promise<string[]> {
   const ids: string[] = [];
   for (const r of rows) {
@@ -136,9 +148,7 @@ test("a lost connection in a supersede gives OB_DB_UNAVAILABLE, the result is un
 
 test("2000 work rows and 3 house rows with stale statistics: the index alone loses house rows, and a house search returns all 3", opts, async () => {
   await prepareTestDatabase();
-  // The vectors are placed so that the HNSW result does not depend on chance.
-  // Before, each row had a random vector, and in some runs the index found all
-  // 3 house rows by chance, so the precondition below failed (a flaky test).
+  // The vectors are placed so that the HNSW result does not depend on chance:
   //   - Each of the 2000 rows is the query vector plus a small random change,
   //     so these rows are the nearest neighbors of the query.
   //   - The 3 house rows are the negative of the query vector: the farthest
@@ -174,7 +184,15 @@ test("2000 work rows and 3 house rows with stale statistics: the index alone los
   // Precondition: with index scans on, the planner uses HNSW, which filters after its scan.
   const plan = (await sql<{ "QUERY PLAN": string }>(`EXPLAIN ${RAW_VECTOR_QUERY}`, args)).map((r) => r["QUERY PLAN"]).join("\n");
   assert.match(plan, /thoughts_embedding_idx/, "precondition: the planner must use the HNSW index");
-  assert.ok((await sql(RAW_VECTOR_QUERY, args)).length < 3, "precondition: the index alone must lose house rows");
+  // pgvector 1.0 turns on the iterative index scan by default (hnsw.iterative_scan
+  // = strict_order): the index then scans on until enough rows match the filter,
+  // so it does not lose rows. pgvector 0.8 has it off by default. The precondition
+  // shows the plain filter-after-scan behavior, so it turns the iterative scan off
+  // in its own connection. (In 0.8 the name is a placeholder until the extension
+  // loads, and Postgres accepts SET for it.) The search below does not depend on
+  // this setting: it turns index scans off and scans each row.
+  const indexOnly = await sqlInOneSession<{ id: string }>(["SET hnsw.iterative_scan = off"], RAW_VECTOR_QUERY, args);
+  assert.ok(indexOnly.length < 3, "precondition: the index alone must lose house rows");
   // The search turns index scans off, so it returns all 3 house rows.
   const rows = await searchThoughts({ query: "???", embedding: stubEmbedding("???"), scopes: ["house"], model: "stub", limit: 10 });
   assert.deepEqual(rows.map((r) => r.id).sort(), [...house].sort());
