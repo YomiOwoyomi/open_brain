@@ -1,0 +1,38 @@
+# systemd unit example for the Open Brain stack (task H3).
+#
+# This unit is the one supervisor of the stack at boot. It waits for Docker
+# and for a tailnet address, then runs "docker compose up -d". The Compose
+# restart policy restarts a container that crashes after a good start.
+#
+# Why the wait: the private door publishes its port on the tailnet address.
+# If Docker starts the container before Tailscale has the address, the port
+# can not bind and the container does not start. This unit starts it again
+# when the address exists.
+#
+# Install (as root):
+#   1. Copy this file to /etc/systemd/system/open-brain.service.
+#      (The real unit file is in .gitignore: it holds local paths.)
+#   2. Replace /path/to/open_brain with the folder of the repository.
+#   3. Run: systemctl daemon-reload && systemctl enable --now open-brain.service
+#   4. Check after a power cycle: curl -H "Host: <tailnet-ip>" http://<tailnet-ip>:8787/healthz
+
+[Unit]
+Description=Open Brain (Docker Compose stack)
+Wants=network-online.target tailscaled.service docker.service
+After=network-online.target tailscaled.service docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/path/to/open_brain
+# Wait for a tailnet IPv4 address, 120 seconds at most.
+ExecStartPre=/bin/sh -c 'i=0; until tailscale ip -4 >/dev/null 2>&1; do i=$((i+1)); [ "$i" -ge 120 ] && exit 1; sleep 1; done'
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose stop
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

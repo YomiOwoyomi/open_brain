@@ -1,0 +1,29 @@
+# Files that the image build must not read. The image needs only the source,
+# the lock file, the scripts, the schema files and the migrations.
+
+# Build output and dependencies are made in the image.
+node_modules/
+dist/
+
+# Secrets and local values.
+.env
+.env.*
+.probe-tokens/
+*.token
+
+# Database dumps and backups hold real rows.
+dumps/
+*.dump
+*.sql.gz
+
+# Not needed in the image.
+.git/
+.github/
+.githooks/
+.gstack/
+test/
+spike/
+docs/
+deploy/
+*.log
+*.md

@@ -1,3 +1,6 @@
 # The pre-push hook is a shell script. Keep Unix line endings, also on Windows,
 # because sh can not run a script with Windows line endings.
 .githooks/* text eol=lf
+
+# The deploy examples run on Linux (sh and systemd), so they keep Unix line endings too.
+deploy/* text eol=lf
