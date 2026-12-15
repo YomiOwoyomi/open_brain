@@ -29,6 +29,13 @@ What to do after the update:
 - The `stub` embedding provider for tests.
 - `supersedes` on `capture_thought` (private door and stdio): the new fact replaces an old fact in one transaction. The errors are `OB_SUPERSEDE_NOT_FOUND`, `OB_SUPERSEDE_INVALID` and `OB_SUPERSEDE_CONFLICT`.
 - A `source` that starts with `public:` is rejected on the private door and in stdio. Only the public door stores it.
+- The HTTP mode (`OPEN_BRAIN_MODE=http`): the private door on `PRIVATE_PORT` (default 8787) with all 5 tools at `/mcp`. Each request gets a new server, so the door keeps no session.
+- `GET /healthz` (the version from `package.json`, no database call) and `GET /readyz` (the database and schema version, one embedding call and the count of rows of another model). `/readyz` keeps the result of the embedding check for 30 seconds.
+- A JSON request log on stderr: one line for each request, with `request_id`, the method, the tool name, the status, `is_error`, `error_code`, `degraded` and the time. A line never has the note content, the query, the source or a token.
+- A configuration check at start in the HTTP mode. It writes one line for each problem, with names and no values, and exits with code 78. The start tries a database that is not ready again for 60 seconds, and it refuses a vector column of another size than the provider makes.
+- New variables: `PRIVATE_ALLOWED_HOSTS` (required in the HTTP mode, host names with no port), `PRIVATE_LISTEN_HOST` (default `127.0.0.1`) and, for Docker Compose only, `POSTGRES_PASSWORD`.
+- `Dockerfile` (two stages, runs as the `node` user), `compose.yaml` (Postgres, Ollama and the server; the private port is published on `TAILNET_IP` only) and `deploy/` (a systemd unit example and a nightly backup example).
+- README section "Private door on a home server": first five minutes, client blocks, checks when the door does not connect, deploy and rollback steps, backups and the test commands.
 
 ### Changed
 
@@ -37,6 +44,13 @@ What to do after the update:
 - A database error shows the SQLSTATE and the constraint name only, never the database message.
 - A capture error after a lost connection or a database error (`OB_DB_UNAVAILABLE`, `OB_INTERNAL`) says that the result is unknown, not "Nothing was stored."
 - `brain_stats` counts only the scopes of the door.
+
+### Security
+
+- The private door has no sign-in. Add a Tailscale ACL that permits port 8787 only from your own devices.
+- The private door refuses each request with an `Origin` header (403), so a web page in a browser on a tailnet device can not use the tools. If a client of yours gets 403, its log line has `rejected_origin`.
+- `POST /mcp` accepts only a body with the media type `application/json` (else 415). Without this check, a body with a content type such as `text/plain; x=application/json` would skip the 100 kb limit and the batch check.
+- `PUBLIC_DOOR=on` is refused with `OB_CONFIG_INVALID` until a later release adds the public door with its sign-in.
 
 ### Fixed
 
