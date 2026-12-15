@@ -6,7 +6,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -203,4 +204,85 @@ test("the start checks pass on the test database", dbTestOptions(), async () => 
   const result = await runStartChecks(env, DEFAULT_START_DEPS);
   assert.equal(result.schemaVersion, 1);
   assert.equal(result.otherModelRows, 0);
+});
+
+// Test-analyst group 2: the real start file against the test database.
+
+/** The test database URL with another password. */
+function withPassword(url: string, password: string): string {
+  const u = new URL(url);
+  u.password = password;
+  return u.toString();
+}
+
+/** The environment of a start in test mode on the test database. */
+function testStartEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    OPEN_BRAIN_MODE: "http",
+    OPEN_BRAIN_TEST: "1",
+    TEST_DATABASE_URL: process.env.TEST_DATABASE_URL,
+    EMBEDDING_PROVIDER: "stub",
+    PRIVATE_ALLOWED_HOSTS: "127.0.0.1",
+    ...extra,
+  };
+}
+
+test("a wrong database password ends the start with exit 1, and stderr has no password", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  const secret = "wrong-pw-xyz";
+  const run = runStart(testStartEnv({ TEST_DATABASE_URL: withPassword(process.env.TEST_DATABASE_URL!, secret) }));
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /OB_INTERNAL/);
+  assert.doesNotMatch(run.stderr, new RegExp(secret));
+  assert.doesNotMatch(run.stderr, /start_retry/, "OB_INTERNAL is not tried again");
+});
+
+test("a vector column of another size ends the start with exit 78", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  const run = runStart(testStartEnv({ EMBEDDING_PROVIDER: "openai", OPENAI_API_KEY: "not-a-real-key" }));
+  assert.equal(run.status, 78, run.stderr);
+  assert.match(run.stderr, /OB_CONFIG_INVALID: .*768 values, and the provider openai makes 1536/);
+  assert.doesNotMatch(run.stderr, /not-a-real-key/);
+});
+
+test("the start line lists the door, its 5 tools and its scopes, and no database URL", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  // A free port: the configuration refuses port 0.
+  const port = await new Promise<number>((resolve) => {
+    const s = createServer().listen(0, "127.0.0.1", () => {
+      const p = (s.address() as AddressInfo).port;
+      s.close(() => resolve(p));
+    });
+  });
+  const require = createRequire(import.meta.url);
+  const tsx = pathToFileURL(require.resolve("tsx")).href;
+  const entry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+  const env: NodeJS.ProcessEnv = testStartEnv({ PRIVATE_PORT: String(port) });
+  for (const name of ["PATH", "Path", "SystemRoot", "TEMP", "TMP"]) if (process.env[name]) env[name] = process.env[name];
+  const child = spawn(process.execPath, ["--import", tsx, entry], { cwd: tmpdir(), env });
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  try {
+    const end = Date.now() + 30_000;
+    while (!stderr.includes('"event":"start"')) {
+      if (Date.now() > end || child.exitCode !== null) throw new Error(`no start line: ${stderr}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const line = JSON.parse(stderr.split("\n").find((l) => l.includes('"event":"start"'))!) as {
+      mode: string;
+      doors: Array<{ name: string; port: number; tools: string[]; scopes: string[] }>;
+      embedding_provider: string;
+      schema_version: number;
+    };
+    assert.equal(line.mode, "http");
+    assert.equal(line.doors[0].name, "private");
+    assert.equal(line.doors[0].port, port);
+    assert.equal(line.doors[0].tools.length, 5);
+    assert.deepEqual(line.doors[0].scopes, ["house", "work", "general"]);
+    assert.equal(line.embedding_provider, "stub");
+    assert.equal(line.schema_version, 1);
+    assert.ok(!stderr.includes(process.env.TEST_DATABASE_URL!), "the database URL is not in stderr");
+  } finally {
+    child.kill();
+  }
 });

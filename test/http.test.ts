@@ -551,3 +551,21 @@ test("a POST with application/json and a charset parameter still reaches the tra
 test("parseHostList writes a bracketed IPv6 entry in the short form of URL.hostname", () => {
   assert.deepEqual(parseHostList("[FD00:0:0::1], Brain.Example"), ["[fd00::1]", "brain.example"]);
 });
+
+// Test-analyst group 1: a body-parser error keeps its own 4xx status.
+
+test("an unsupported charset or encoding gets 415, not 500, and its log line has request_id", async () => {
+  const lines: Array<Record<string, unknown>> = [];
+  const { doors, url } = await startTestDoor(lines);
+  try {
+    const charset = await post(url, JSON.stringify(INITIALIZE), { "content-type": "application/json; charset=latin2" });
+    assert.equal(charset.status, 415);
+    const encoding = await post(url, JSON.stringify(INITIALIZE), { "content-encoding": "x-bogus" });
+    assert.equal(encoding.status, 415);
+    await waitFor(() => lines.filter((l) => l.http_status !== undefined).length >= 2);
+    for (const line of lines) assert.match(String(line.request_id), /^[0-9a-f-]{36}$/);
+    assert.ok(lines.every((l) => l.event !== "request_error"), "a 4xx is not a request_error");
+  } finally {
+    await doors.close();
+  }
+});

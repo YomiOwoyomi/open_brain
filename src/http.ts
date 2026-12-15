@@ -312,20 +312,25 @@ export function createDoorApp(options: DoorOptions): Express {
     res.status(405).set("Allow", "POST").json(jsonRpcError(-32000, "Method not allowed."));
   });
 
-  // Errors of the body parser: bad JSON gets 400, a large body gets 413.
-  // Each other error gets 500 with no detail in the body.
+  // Errors of the body parser: bad JSON gets 400, a large body gets 413, and
+  // each other client error of the parser (for example an unsupported charset
+  // or encoding, 415) keeps its own 4xx status. Each other error gets 500 with
+  // no detail in the body, and one log line with the request id.
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
       return;
     }
-    const type = (err as { type?: unknown } | null)?.type;
-    if (type === "entity.parse.failed") {
+    const e = err as { type?: unknown; status?: unknown; expose?: unknown } | null;
+    if (e?.type === "entity.parse.failed") {
       res.status(400).json(jsonRpcError(-32700, "Parse error: Invalid JSON"));
-    } else if (type === "entity.too.large") {
+    } else if (e?.type === "entity.too.large") {
       res.status(413).json(jsonRpcError(-32000, `The request body is larger than ${BODY_LIMIT}.`));
+    } else if (typeof e?.status === "number" && e.status >= 400 && e.status < 500 && e.expose === true) {
+      // A client error that the parser made safe to show (http-errors sets expose for 4xx).
+      res.status(e.status).json(jsonRpcError(-32000, firstLine(err)));
     } else {
-      log({ door: profile.name, event: "request_error", message: firstLine(err) });
+      log({ request_id: res.locals.requestId, door: profile.name, event: "request_error", message: firstLine(err) });
       res.status(500).json(jsonRpcError(-32603, "Internal server error"));
     }
   });
