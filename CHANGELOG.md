@@ -8,6 +8,7 @@ Each release has one entry. The newest entry is first.
 
 - `capture_thought`, `search_brain` and `list_recent` require `scope`. The values are `house`, `work`, `career`, `personal` and `general`. Search and list also accept `all`. A call with no `scope` fails with a message that lists the values.
 - Each tool rejects an unknown key, for example a misspelled one. Before, the server removed the key with no message.
+- `content` has a maximum of 800 words. The error for a longer note tells the client to save it as a Google Doc and to capture a short summary with the link. See "Long notes" in the README.
 - `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. `limit` and `days` must be whole numbers, and `days` has a maximum of 3650.
 - `EMBEDDING_PROVIDER=stub` needs `OPEN_BRAIN_TEST=1`.
 - `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. Before, an unknown value used OpenAI with no message.
@@ -50,6 +51,8 @@ To go back to an earlier version, see "Roll back to an earlier version" in the R
 - A capture error after a lost connection or a database error (`OB_DB_UNAVAILABLE`, `OB_INTERNAL`) says that the result is unknown, not "Nothing was stored."
 - `brain_stats` counts only the scopes of the door.
 - The tool descriptions tell the client when to use each scope, and name only the scopes of the door.
+- The description of `search_brain` tells the client to open a linked Google Doc when it needs the full text.
+- The published schema of `content` has no `maxLength`. The description of the field gives the two limits.
 - A `supersedes` id of a fact in another scope still fails. The message now tells the client how to move the fact to another scope.
 
 ### Security

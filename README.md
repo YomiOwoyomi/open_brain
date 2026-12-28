@@ -317,7 +317,7 @@ See "Tests" in [AGENTS.md](AGENTS.md) for the rules.
 
 | Tool | Purpose |
 |------|--------|
-| **capture_thought** | Save a thought (`content`, required `scope`, optional `source`). It is embedded and stored. Returns the row id and the scope. Optional `supersedes` (private door and stdio only): the id of a fact that the new fact replaces. The old fact becomes invalid in the same transaction. If the id is unknown or already invalid, the call fails and stores nothing. |
+| **capture_thought** | Save a thought (`content` of 800 words or less, required `scope`, optional `source`). For a longer note, see [Long notes](#long-notes). It is embedded and stored. Returns the row id and the scope. Optional `supersedes` (private door and stdio only): the id of a fact that the new fact replaces. The old fact becomes invalid in the same transaction. If the id is unknown or already invalid, the call fails and stores nothing. |
 | **search_brain** | Hybrid search in one scope: by meaning (vector) and by text (e.g. “furnace filter size”, “What size is 20x25x1?”). A row that contains a part number of the query comes first. If the embedding fails, the result has the text matches only, with a note on the first line. Each result includes its scope and its row id. |
 | **list_recent** | List recent thoughts of one scope (optional: last N days). Each result includes its scope and its row id. |
 | **brain_stats** | Count of thoughts and activity in the last 7 and 30 days. |
@@ -338,7 +338,38 @@ To move a fact to another scope, capture it again with the new scope and with no
 
 **CAUTION: Review each `general` row before a later version opens the public door.** The public door (a later phase) can read `house` and `general`, so a private note in `general` could show on the phone. Review each valid `general` row, not only the old ones, because a client can store a private fact there at any time. Move each private row to `personal`, `career` or `work`.
 
-Limits: `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. The limit counts UTF-16 units, as JavaScript does.
+Limits: `content` has a maximum of 800 words. `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. A word is a piece of text between white space. The character limit counts UTF-16 units, as JavaScript does.
+
+### Long notes
+
+A note of more than 800 words goes into a Google Doc, and Open Brain stores a short note that points to it.
+
+1. The client calls `capture_thought` with the long note. The server refuses it, stores nothing, and gives the next step in the error. A client that reads the tool description can skip this step.
+2. The client saves the full note as a Google Doc in the Drive folder `Open Brain Notes`. If the folder does not exist, the client makes it.
+3. The client calls `capture_thought` with a pointer note: a title, a summary of 2 to 5 sentences with the exact values, and the link of the document.
+
+An example of a pointer note:
+
+```text
+Furnace replacement notes. The new furnace uses a 20x25x1 filter and has a 10-year warranty.
+The installer comes back in October for the first service.
+Full note: https://docs.google.com/document/d/<document-id>
+```
+
+The server does not connect to Google. The client makes the document, so the client needs a Google Drive connector.
+
+Know these limits:
+
+- `search_brain` searches the pointer note only, not the text of the document. Put each value that you want to find into the summary.
+- If the client has no Google Drive connector, it can not save the long note. It must tell you, and must not cut or split the note.
+- If the document is made but the capture of the pointer note fails, no search finds the document. Tell the client to capture the pointer note again.
+- A note of 800 words or less can still have more than 8192 characters. The server refuses it, and the same steps apply.
+- In the HTTP mode, a request above 100 kb gets HTTP 413 before the word check. Nothing is stored.
+- The rule applies to new notes only. Existing rows do not change.
+
+**CAUTION:** Do not share the folder by link. The scope of the pointer note does not protect the document, because Google Drive controls the access to it. Google stores the full text of each long note, also of a `personal` note.
+
+**CAUTION:** The database backup does not include the documents. Make a separate copy of the folder if you need one.
 
 An error starts with a stable code, for example `OB_EMBEDDING_UNAVAILABLE`. See [docs/errors.md](docs/errors.md) for each code and its fix.
 

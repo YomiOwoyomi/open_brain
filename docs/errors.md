@@ -45,6 +45,14 @@ The tool input is not correct. For example, `scope` is missing or has a value th
 
 Fix: correct the input as the message tells you, then call the tool again. Nothing was stored.
 
+A note of more than 800 words, or of more than 8192 characters, gives this message:
+
+```text
+content is too long: 950 words. The limit is 800. Save the full note as a Google Doc in the Drive folder 'Open Brain Notes'. Then capture a short summary with the link of the document (OB_VALIDATION)
+```
+
+Fix: do not cut or split the note. Save it as a Google Doc, then capture a pointer note with the link. See "Long notes" in the README. If a note is above both limits, the message gives the word count only.
+
 ## OB_EMBEDDING_UNAVAILABLE
 
 The embedding call failed or took more than 15 seconds. The message names the provider and the model.
