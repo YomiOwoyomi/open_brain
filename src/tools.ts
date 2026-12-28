@@ -23,8 +23,11 @@ import {
 export const TOOL_NAMES = ["capture_thought", "invalidate_thought", "search_brain", "list_recent", "brain_stats"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
-/** The scope values that a row can have. */
-export const SCOPES = ["house", "work", "general"] as const;
+/**
+ * The scope values that a row can have. The database check thoughts_scope_check
+ * (migration 002) has the same list, so a new value also needs a new migration.
+ */
+export const SCOPES = ["house", "work", "career", "personal", "general"] as const;
 export type Scope = (typeof SCOPES)[number];
 
 /**
@@ -193,8 +196,14 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
   };
 }
 
-/** The maximum length of content and query: the length at which the embedders cut a text. */
+/** The maximum length of content and query in characters: the length at which the embedders cut a text. */
 export const MAX_TEXT = MAX_EMBED_INPUT;
+
+/** The maximum number of words in a note. A longer note goes into a Google Doc, and the brain stores a summary with its link. */
+const MAX_NOTE_WORDS = 800;
+
+/** The Drive folder for the long notes. The client makes the document: the server does not connect to Google. */
+const NOTES_FOLDER = "Open Brain Notes";
 
 /** The maximum value of list_recent days (10 years). A larger value overflows the date math in Postgres. */
 export const MAX_DAYS = 3650;
@@ -202,9 +211,24 @@ export const MAX_DAYS = 3650;
 /** The maximum length of the source value that the client sends. */
 export const MAX_SOURCE = 64;
 
-/** The guidance line of each tool description. */
-const SCOPE_GUIDANCE =
-  "Use `house` for home facts and `work` for project facts. Use `all` only when the user asks across topics.";
+/** What each scope is for. The type makes a new scope with no text here a compile error. */
+const SCOPE_USE: Record<Scope, string> = {
+  house: "home facts",
+  work: "project facts",
+  career: "the job search",
+  personal: "private facts such as family and health",
+  general: "other facts that are not private",
+};
+
+/**
+ * The guidance line of each tool description. It names only the scopes of the
+ * door, so a public door does not tell a client about a scope that it refuses.
+ */
+function scopeGuidance(p: DoorProfile): string {
+  // ListFormat gives "a and b" for two items, and "a, b, and c" for three or more.
+  const list = new Intl.ListFormat("en").format(p.allowedScopes.map((s) => `\`${s}\` for ${SCOPE_USE[s]}`));
+  return `Use ${list}. Use \`all\` only when the user asks across topics.`;
+}
 
 /** The validation message for scope. It lists the scopes of the door. */
 function scopeMessage(p: DoorProfile): string {
@@ -216,7 +240,7 @@ function captureScope(p: DoorProfile) {
   const message = scopeMessage(p);
   return z
     .enum(p.allowedScopes as [Scope, ...Scope[]], { errorMap: () => ({ message }) })
-    .describe(`The scope of the fact: ${p.allowedScopes.join(", ")}. ${SCOPE_GUIDANCE}`);
+    .describe(`The scope of the fact: ${p.allowedScopes.join(", ")}. ${scopeGuidance(p)}`);
 }
 
 /** The scope field of search_brain and list_recent: one scope of the door, or all. */
@@ -224,19 +248,16 @@ function readScope(p: DoorProfile) {
   const message = scopeMessage(p);
   return z
     .enum(["all", ...p.allowedScopes] as [string, ...string[]], { errorMap: () => ({ message }) })
-    .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${SCOPE_GUIDANCE}`);
+    .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${scopeGuidance(p)}`);
 }
 
-/**
- * A text field with a length of 1 to `max` characters. The message names the
- * limit and the actual length. (A length counts UTF-16 units, as JavaScript does.)
- */
-function boundedText(field: string, max: number) {
+/** A text field with a minimum of 1 character, and the messages for a missing, a wrong and an empty value. */
+function requiredText(field: string) {
   return z
     .string({
       errorMap: (issue, ctx) => {
         if (issue.code === "too_big") {
-          return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${max} (OB_VALIDATION)` };
+          return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${issue.maximum} (OB_VALIDATION)` };
         }
         if (issue.code === "too_small") return { message: `${field} is empty. Give at least 1 character (OB_VALIDATION)` };
         if (issue.code === "invalid_type") {
@@ -247,8 +268,48 @@ function boundedText(field: string, max: number) {
         return { message: ctx.defaultError };
       },
     })
-    .min(1)
-    .max(max);
+    .min(1);
+}
+
+/**
+ * A text field with a length of 1 to `max` characters. The message names the
+ * limit and the actual length. (A length counts UTF-16 units, as JavaScript does.)
+ */
+function boundedText(field: string, max: number) {
+  return requiredText(field).max(max);
+}
+
+/** The number of words in a text. A word is a piece of text between white space. */
+function countWords(text: string): number {
+  return text.trim().split(/\s+/u).length;
+}
+
+/**
+ * The content field of capture_thought. A note above one of the two limits is
+ * refused, and the message tells the client to make a Google Doc.
+ *
+ * One check tests both limits, words first, so a refused note gets one message
+ * only. With .max() and a second check, zod gives two messages. For that
+ * reason the published schema has no maxLength, and the description gives the limits.
+ * The folder name has single quotes: the SDK shows the message as JSON, which
+ * puts a backslash before a double quote.
+ */
+function noteField() {
+  return requiredText("content")
+    .superRefine((text, ctx) => {
+      const words = countWords(text);
+      let excess: string;
+      if (words > MAX_NOTE_WORDS) excess = `${words} words. The limit is ${MAX_NOTE_WORDS}.`;
+      else if (text.length > MAX_TEXT) excess = `${text.length} characters. The limit is ${MAX_TEXT}.`;
+      else return;
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          `content is too long: ${excess} Save the full note as a Google Doc in the Drive folder '${NOTES_FOLDER}'. ` +
+          "Then capture a short summary with the link of the document (OB_VALIDATION)",
+      });
+    })
+    .describe(`The thought or note to save: a maximum of ${MAX_NOTE_WORDS} words and ${MAX_TEXT} characters`);
 }
 
 /** The supersedes field of capture_thought (only on a profile with allowSupersede). */
@@ -312,13 +373,16 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "Capture thought",
         description:
           "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. " +
-          `scope is required. ${SCOPE_GUIDANCE} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
+          `scope is required. ${scopeGuidance(p)} Optional: set source (e.g. 'cursor', 'claude', 'slack'). ` +
+          `A note has a maximum of ${MAX_NOTE_WORDS} words. If a note is longer, save the full note as a Google Doc in the Drive folder '${NOTES_FOLDER}'. ` +
+          "Then capture a title, a short summary with the exact values, and the link of the document. " +
+          "If you can not make the document, tell the user. Do not cut or split the note.",
         // .strict(): an unknown key (for example a misspelled one) fails
         // validation. The public profile has no supersedes field, so a public
         // call that sends it fails and stores nothing.
         inputSchema: z
           .object({
-            content: boundedText("content", MAX_TEXT).describe("The thought or note to save"),
+            content: noteField(),
             scope: captureScope(p),
             source: sourceField(p),
             ...(p.allowSupersede ? { supersedes: SUPERSEDES_FIELD } : ({} as { supersedes?: typeof SUPERSEDES_FIELD })),
@@ -384,8 +448,9 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
       {
         title: "Search brain",
         description:
-          "Search your Open Brain by meaning. Give a natural language query (e.g. 'career change', 'meeting with Sarah'); returns the most relevant thoughts. " +
-          `scope is required. ${SCOPE_GUIDANCE}`,
+          "Search your Open Brain by meaning. Give a natural language query (e.g. 'furnace filter size', 'meeting with Sarah'); returns the most relevant thoughts. " +
+          `scope is required. ${scopeGuidance(p)} ` +
+          `If a result links to a Google Doc in '${NOTES_FOLDER}' and you need the full text, open that document.`,
         inputSchema: z
           .object({
             query: boundedText("query", MAX_TEXT).describe("What to search for (by meaning)"),
@@ -431,7 +496,7 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "List recent thoughts",
         description:
           "List thoughts you captured recently. Optionally limit to the last N days (e.g. 7 for this week). " +
-          `scope is required. ${SCOPE_GUIDANCE}`,
+          `scope is required. ${scopeGuidance(p)}`,
         inputSchema: z
           .object({
             scope: readScope(p),

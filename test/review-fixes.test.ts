@@ -91,7 +91,7 @@ test("listMigrations refuses a bad file name and a repeated version", () => {
   }
 });
 
-test("two parallel migrate runs apply version 1 once", opts, async () => {
+test("two parallel migrate runs apply each version once", opts, async () => {
   const a = new pg.Client({ connectionString: resolveDatabaseUrl() });
   const b = new pg.Client({ connectionString: resolveDatabaseUrl() });
   try {
@@ -120,8 +120,8 @@ test("two parallel migrate runs apply version 1 once", opts, async () => {
     } finally {
       await holder.end().catch(() => {});
     }
-    assert.deepEqual(results.map((r) => r.applied.length).sort(), [0, 1]);
-    assert.equal((await sql<{ n: number }>("SELECT count(*)::int AS n FROM schema_migrations"))[0].n, 1);
+    assert.deepEqual(results.map((r) => r.applied.length).sort(), [0, 2]);
+    assert.equal((await sql<{ n: number }>("SELECT count(*)::int AS n FROM schema_migrations"))[0].n, 2);
   } finally {
     await a.end().catch(() => {});
     await b.end().catch(() => {});

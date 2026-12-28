@@ -10,27 +10,17 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
-import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
-import { checkSchemaVersion, closePool, resolveDatabaseUrl } from "../src/db.js";
+import { dbTestOptions, makeVersion1Database, prepareTestDatabase, withClient } from "./helpers/db.js";
+import { checkSchemaVersion, closePool } from "../src/db.js";
 import { applyMigrations, listMigrations, readSchemaVersion, REQUIRED_SCHEMA_VERSION } from "../src/migrate.js";
 import { ObError } from "../src/errors.js";
+import { SCOPES } from "../src/tools.js";
 
 const ROOT = join(import.meta.dirname, "..");
 
 after(async () => {
   await closePool();
 });
-
-/** Run fn with one connected client of the test database. */
-async function withClient<T>(fn: (c: pg.Client) => Promise<T>): Promise<T> {
-  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
-  await client.connect();
-  try {
-    return await fn(client);
-  } finally {
-    await client.end();
-  }
-}
 
 /** A text picture of the thoughts table: its columns, constraints and indexes. */
 async function schemaPicture(c: pg.Client): Promise<string> {
@@ -52,20 +42,38 @@ const vector = (n: number) => `[${new Array(n).fill(0.1).join(",")}]`;
 
 test("the highest migration file is the version that the code needs", () => {
   const versions = listMigrations().map((m) => m.version);
-  assert.deepEqual(versions, [1]);
+  assert.deepEqual(versions, [1, 2]);
   assert.equal(Math.max(...versions), REQUIRED_SCHEMA_VERSION);
 });
 
-test("a second run gives no error and no change, and schema_migrations has version 1", dbTestOptions(), async () => {
+test("the migrations on an empty database apply versions 1 and 2, and the new scopes work", dbTestOptions(), async () => {
+  try {
+    await withClient(async (c) => {
+      await dropAll(c);
+      assert.deepEqual(await applyMigrations(c), { applied: [1, 2], labeled: 0 });
+      assert.equal(await readSchemaVersion(c), 2);
+      for (const scope of SCOPES) {
+        await c.query("INSERT INTO thoughts (content, embedding, scope) VALUES ('x', $1::vector, $2)", [vector(768), scope]);
+      }
+    });
+  } finally {
+    await prepareTestDatabase();
+  }
+});
+
+test("a second run gives no error and no change, and schema_migrations has version 2", dbTestOptions(), async () => {
   await prepareTestDatabase();
   await withClient(async (c) => {
     const before = await schemaPicture(c);
     assert.deepEqual(await applyMigrations(c), { applied: [], labeled: 0 });
     assert.equal(await schemaPicture(c), before);
-    // The file itself is idempotent too: a run by hand changes nothing.
-    await c.query(readFileSync(join(ROOT, "migrations", "001-scope-hybrid.sql"), "utf8"));
-    assert.equal(await schemaPicture(c), before);
-    assert.equal(await readSchemaVersion(c), 1);
+    // Each file is idempotent too: a run by hand changes nothing. After 001, the
+    // check must still have the 5 scopes, not the old list.
+    for (const m of listMigrations()) {
+      await c.query(readFileSync(m.path, "utf8"));
+      assert.equal(await schemaPicture(c), before, m.name);
+    }
+    assert.equal(await readSchemaVersion(c), 2);
   });
 });
 
@@ -79,6 +87,40 @@ test("a row with scope = 'garden' is rejected by the CHECK", dbTestOptions(), as
   });
 });
 
+test("the scope check of the database has the same values as SCOPES", dbTestOptions(), async () => {
+  await prepareTestDatabase();
+  await withClient(async (c) => {
+    const res = await c.query<{ def: string }>("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'thoughts_scope_check'");
+    assert.equal(res.rows.length, 1);
+    const values = [...res.rows[0].def.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    assert.deepEqual(values.sort(), [...SCOPES].sort());
+  });
+});
+
+test("migration 002 on a version 1 database with rows changes no row, and then permits the new scopes", dbTestOptions(), async () => {
+  try {
+    await withClient(async (c) => {
+      await makeVersion1Database(c);
+      const insert = (scope: string) => c.query("INSERT INTO thoughts (content, embedding, scope) VALUES ($1, $2::vector, $1)", [scope, vector(768)]);
+      for (const scope of ["house", "work", "general"]) await insert(scope);
+      // The start point is the real old schema: it refuses a new scope.
+      await assert.rejects(insert("career"), (err: { code?: string }) => err.code === "23514");
+      const rows = async () => (await c.query("SELECT to_jsonb(t) AS row FROM thoughts t ORDER BY id")).rows;
+      const before = await rows();
+      assert.equal(before.length, 3);
+
+      assert.deepEqual(await applyMigrations(c), { applied: [2], labeled: 0 });
+      assert.deepEqual(await rows(), before);
+      assert.equal(await readSchemaVersion(c), 2);
+      for (const scope of ["career", "personal"]) await insert(scope);
+      assert.deepEqual(await applyMigrations(c), { applied: [], labeled: 0 });
+    });
+  } finally {
+    await withClient(dropAll);
+    await prepareTestDatabase();
+  }
+});
+
 test("the migration on a database with rows sets scope, and labels rows with the model of the active provider", dbTestOptions(), async () => {
   /** Make an old table with one row, migrate it with the backfill, and return the row. */
   async function migrateOne(schemaFile: string, dims: number, backfill: { model: string; dims: number } | null) {
@@ -87,7 +129,7 @@ test("the migration on a database with rows sets scope, and labels rows with the
       await c.query(readFileSync(join(ROOT, schemaFile), "utf8"));
       await c.query("INSERT INTO thoughts (content, embedding) VALUES ('old fact', $1::vector)", [vector(dims)]);
       const result = await applyMigrations(c, schemaFile, backfill);
-      assert.deepEqual(result.applied, [1]);
+      assert.deepEqual(result.applied, [1, 2]);
       return { labeled: result.labeled, rows: (await c.query("SELECT scope, embedding_model FROM thoughts")).rows };
     });
   }
@@ -130,13 +172,27 @@ test("a later run labels a row that an old process stored with no model, and kee
 test("a database at version 0 gives OB_SCHEMA_OLD, and a current one passes", dbTestOptions(), async () => {
   try {
     await prepareTestDatabase();
-    assert.equal(await checkSchemaVersion(), 1);
+    assert.equal(await checkSchemaVersion(), 2);
     await withClient((c) => c.query("DROP TABLE schema_migrations"));
     await assert.rejects(checkSchemaVersion(), (err: unknown) => {
       assert.ok(err instanceof ObError);
       assert.equal(err.code, "OB_SCHEMA_OLD");
       assert.match(err.message, /version 0/);
       assert.equal(err.next, "Run: npm run migrate");
+      return true;
+    });
+  } finally {
+    await prepareTestDatabase();
+  }
+});
+
+test("a database at version 1 gives OB_SCHEMA_OLD with the two version numbers", dbTestOptions(), async () => {
+  try {
+    await withClient(makeVersion1Database);
+    await assert.rejects(checkSchemaVersion(), (err: unknown) => {
+      assert.ok(err instanceof ObError);
+      assert.equal(err.code, "OB_SCHEMA_OLD");
+      assert.equal(err.message, "The database is at schema version 1, and the code needs version 2.");
       return true;
     });
   } finally {

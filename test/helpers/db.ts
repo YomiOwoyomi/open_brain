@@ -11,9 +11,10 @@
 //      same guards protect the schema step and the TRUNCATE: the name must end
 //      in "_test", and it must not be the database of DATABASE_URL.
 //   3. No test file imports dotenv, so a local .env is never read by a test.
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { resolveDatabaseUrl } from "../../src/db.js";
-import { applyMigrations } from "../../src/migrate.js";
+import { applyMigrations, listMigrations } from "../../src/migrate.js";
 
 // Rule 1: turn on test mode at load time.
 process.env.OPEN_BRAIN_TEST = "1";
@@ -53,4 +54,28 @@ export async function prepareTestDatabase(env: NodeJS.ProcessEnv = process.env):
   } finally {
     await client.end();
   }
+}
+
+/** Run fn with one connected client of the test database. */
+export async function withClient<T>(fn: (c: pg.Client) => Promise<T>): Promise<T> {
+  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * Make a version 1 database: drop the tables, apply the base schema and
+ * migration 001 only, and record version 1. The caller must run
+ * prepareTestDatabase() at the end, so the next test starts from the current schema.
+ */
+export async function makeVersion1Database(client: pg.Client): Promise<void> {
+  await client.query("DROP TABLE IF EXISTS thoughts, schema_migrations");
+  await client.query(readFileSync(new URL("../../schema-ollama.sql", import.meta.url), "utf8"));
+  await client.query(readFileSync(listMigrations().find((m) => m.version === 1)!.path, "utf8"));
+  await client.query("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
+  await client.query("INSERT INTO schema_migrations (version) VALUES (1)");
 }

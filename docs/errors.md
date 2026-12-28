@@ -41,9 +41,17 @@ Fix: run `npm run migrate`. The command is safe to run again: it applies only th
 
 ## OB_VALIDATION
 
-The tool input is not correct. For example, `scope` is missing or has a value that the door does not permit, or a text is too long.
+The tool input is not correct. For example, `scope` is missing or has a value that the door does not permit, a text is too long, or `supersedes` names a fact of another scope.
 
 Fix: correct the input as the message tells you, then call the tool again. Nothing was stored.
+
+A note of more than 800 words, or of more than 8192 characters, gives this message:
+
+```text
+content is too long: 950 words. The limit is 800. Save the full note as a Google Doc in the Drive folder 'Open Brain Notes'. Then capture a short summary with the link of the document (OB_VALIDATION)
+```
+
+Fix: do not cut or split the note. Save it as a Google Doc, then capture a pointer note with the link. See "Long notes" in the README. If a note is above both limits, the message gives the word count only.
 
 ## OB_EMBEDDING_UNAVAILABLE
 
@@ -88,6 +96,8 @@ Fix: read the current fact first. Do not try again with the same id.
 
 An error that has no other code. For a database error, the message has the SQLSTATE and the constraint name only, for example `Database error 23514 (constraint thoughts_scope_check).`. The database message is not shown, because it can quote an input value.
 
-Fix: look up the SQLSTATE in the Postgres documentation. If the cause is not clear, open an issue with the code and the message.
+If the constraint is `thoughts_scope_check`, the database can have an old schema. Run `npm run migrate`. The stdio mode has no schema check at start, so this error can occur there.
+
+Fix for another error: look up the SQLSTATE in the Postgres documentation. If the cause is not clear, open an issue with the code and the message.
 
 For a capture, the result is unknown. Run `list_recent` before you try again.
