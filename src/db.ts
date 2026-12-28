@@ -14,7 +14,7 @@ export interface ThoughtRow {
   type: string | null;
   action_items: string[];
   source: string | null;
-  /** house, work or general. */
+  /** One of the values of SCOPES (src/tools.ts). */
   scope: string;
   created_at: Date;
 }
@@ -243,7 +243,7 @@ export async function checkSchemaVersion(): Promise<number> {
   if (version < REQUIRED_SCHEMA_VERSION) {
     throw new ObError(
       "OB_SCHEMA_OLD",
-      `The database is at schema version ${version}, and the code needs version ${REQUIRED_SCHEMA_VERSION} (for example, the scope column).`,
+      `The database is at schema version ${version}, and the code needs version ${REQUIRED_SCHEMA_VERSION}.`,
       "Run: npm run migrate",
     );
   }
@@ -335,7 +335,9 @@ async function insertSuperseding(
       throw new ObError(
         "OB_VALIDATION",
         `The new fact has scope ${params.scope}, and the fact ${oldId} has scope ${row.scope}. A fact can replace only a fact of the same scope.`,
-        `Capture it again with scope ${row.scope}.`
+        // The old scope can be the wrong one (for example a private fact in general), so the text gives both ways.
+        `If the old scope is correct, capture it again with scope ${row.scope}. ` +
+          "To change the scope, capture the new fact with no supersedes, then call invalidate_thought with the old id."
       );
     }
     const inserted = await insertRow(client, params);

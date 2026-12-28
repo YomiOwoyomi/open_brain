@@ -23,8 +23,11 @@ import {
 export const TOOL_NAMES = ["capture_thought", "invalidate_thought", "search_brain", "list_recent", "brain_stats"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
-/** The scope values that a row can have. */
-export const SCOPES = ["house", "work", "general"] as const;
+/**
+ * The scope values that a row can have. The database check thoughts_scope_check
+ * (migration 002) has the same list, so a new value also needs a new migration.
+ */
+export const SCOPES = ["house", "work", "career", "personal", "general"] as const;
 export type Scope = (typeof SCOPES)[number];
 
 /**
@@ -202,9 +205,26 @@ export const MAX_DAYS = 3650;
 /** The maximum length of the source value that the client sends. */
 export const MAX_SOURCE = 64;
 
-/** The guidance line of each tool description. */
-const SCOPE_GUIDANCE =
-  "Use `house` for home facts and `work` for project facts. Use `all` only when the user asks across topics.";
+/** What each scope is for. The type makes a new scope with no text here a compile error. */
+const SCOPE_USE: Record<Scope, string> = {
+  house: "home facts",
+  work: "project facts",
+  career: "the job search",
+  personal: "private facts such as family and health",
+  general: "other facts that are not private",
+};
+
+/**
+ * The guidance line of each tool description. It names only the scopes of the
+ * door, so a public door does not tell a client about a scope that it refuses.
+ */
+function scopeGuidance(p: DoorProfile): string {
+  const uses = p.allowedScopes.map((s) => `\`${s}\` for ${SCOPE_USE[s]}`);
+  const last = uses.pop();
+  // Two items get "a and b". Three or more get "a, b, and c".
+  const list = uses.length > 1 ? `${uses.join(", ")}, and ${last}` : [...uses, last].join(" and ");
+  return `Use ${list}. Use \`all\` only when the user asks across topics.`;
+}
 
 /** The validation message for scope. It lists the scopes of the door. */
 function scopeMessage(p: DoorProfile): string {
@@ -216,7 +236,7 @@ function captureScope(p: DoorProfile) {
   const message = scopeMessage(p);
   return z
     .enum(p.allowedScopes as [Scope, ...Scope[]], { errorMap: () => ({ message }) })
-    .describe(`The scope of the fact: ${p.allowedScopes.join(", ")}. ${SCOPE_GUIDANCE}`);
+    .describe(`The scope of the fact: ${p.allowedScopes.join(", ")}. ${scopeGuidance(p)}`);
 }
 
 /** The scope field of search_brain and list_recent: one scope of the door, or all. */
@@ -224,7 +244,7 @@ function readScope(p: DoorProfile) {
   const message = scopeMessage(p);
   return z
     .enum(["all", ...p.allowedScopes] as [string, ...string[]], { errorMap: () => ({ message }) })
-    .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${SCOPE_GUIDANCE}`);
+    .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${scopeGuidance(p)}`);
 }
 
 /**
@@ -312,7 +332,7 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "Capture thought",
         description:
           "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. " +
-          `scope is required. ${SCOPE_GUIDANCE} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
+          `scope is required. ${scopeGuidance(p)} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
         // .strict(): an unknown key (for example a misspelled one) fails
         // validation. The public profile has no supersedes field, so a public
         // call that sends it fails and stores nothing.
@@ -384,8 +404,8 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
       {
         title: "Search brain",
         description:
-          "Search your Open Brain by meaning. Give a natural language query (e.g. 'career change', 'meeting with Sarah'); returns the most relevant thoughts. " +
-          `scope is required. ${SCOPE_GUIDANCE}`,
+          "Search your Open Brain by meaning. Give a natural language query (e.g. 'furnace filter size', 'meeting with Sarah'); returns the most relevant thoughts. " +
+          `scope is required. ${scopeGuidance(p)}`,
         inputSchema: z
           .object({
             query: boundedText("query", MAX_TEXT).describe("What to search for (by meaning)"),
@@ -431,7 +451,7 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "List recent thoughts",
         description:
           "List thoughts you captured recently. Optionally limit to the last N days (e.g. 7 for this week). " +
-          `scope is required. ${SCOPE_GUIDANCE}`,
+          `scope is required. ${scopeGuidance(p)}`,
         inputSchema: z
           .object({
             scope: readScope(p),

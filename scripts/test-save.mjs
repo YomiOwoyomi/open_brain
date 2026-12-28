@@ -4,16 +4,17 @@
  * Uses the same path as the MCP server. Run after: npm run build
  * Usage: node scripts/test-save.mjs "Your thought here" [scope]
  *    or: node scripts/test-save.mjs   (uses default text)
- * scope is house, work or general (default: general).
+ * scope is one of the values of SCOPES in src/tools.ts (default: general).
  */
 import "dotenv/config";
 import { embed, getEmbeddingModelName } from "../dist/embeddings.js";
 import { insertThought } from "../dist/db.js";
+import { SCOPES } from "../dist/tools.js";
 
 const content = process.argv[2]?.trim() || "Test thought from Open Brain script";
 const scope = process.argv[3]?.trim() || "general";
-if (!["house", "work", "general"].includes(scope)) {
-  console.error("FAIL: scope must be house, work or general.");
+if (!SCOPES.includes(scope)) {
+  console.error(`FAIL: scope must be one of: ${SCOPES.join(", ")}.`);
   process.exit(1);
 }
 

@@ -16,7 +16,7 @@ const ROOT = join(import.meta.dirname, "..");
 export const MIGRATIONS_DIR = join(ROOT, "migrations");
 
 /** The schema version that this code needs. checkSchemaVersion() in src/db.ts compares with it (task H1b calls it at start). */
-export const REQUIRED_SCHEMA_VERSION = 1;
+export const REQUIRED_SCHEMA_VERSION = 2;
 
 /** One migration file: its version (the number at the start of the name) and its path. */
 export interface Migration {

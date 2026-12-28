@@ -177,6 +177,11 @@ test("a supersede of a row with another scope fails with OB_VALIDATION and chang
     const res = await quietCall(t, "capture_thought", { content: "Fact B", scope: "work", supersedes: oldId });
     assert.equal(res.isError, true);
     assert.match(res.text, /^OB_VALIDATION: .*has scope house.*Nothing was stored\./);
+    // The next step gives both ways, so a client does not put a private fact back into the old scope.
+    assert.match(
+      res.text,
+      /If the old scope is correct, capture it again with scope house\. To change the scope, capture the new fact with no supersedes, then call invalidate_thought with the old id\./,
+    );
     const old = await sql<{ invalidated_at: Date | null }>("SELECT invalidated_at FROM thoughts WHERE id = $1", [oldId]);
     assert.equal(old[0].invalidated_at, null);
   });

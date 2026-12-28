@@ -21,9 +21,10 @@ import {
   START_RETRY_INTERVAL_MS,
   type StartDeps,
 } from "../src/config.js";
+import pg from "pg";
 import { ObError } from "../src/errors.js";
-import { closePool, readVectorDims } from "../src/db.js";
-import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
+import { closePool, readVectorDims, resolveDatabaseUrl } from "../src/db.js";
+import { dbTestOptions, makeVersion1Database, prepareTestDatabase } from "./helpers/db.js";
 
 after(closePool);
 
@@ -206,7 +207,7 @@ test("the start checks pass on the test database", dbTestOptions(), async () => 
   assert.equal(await readVectorDims(), 768);
   const env = { ...process.env, EMBEDDING_PROVIDER: "stub" };
   const result = await runStartChecks(env, DEFAULT_START_DEPS);
-  assert.equal(result.schemaVersion, 1);
+  assert.equal(result.schemaVersion, 2);
   assert.equal(result.otherModelRows, 0);
 });
 
@@ -249,6 +250,20 @@ test("a vector column of another size ends the start with exit 78", dbTestOption
   assert.doesNotMatch(run.stderr, /not-a-real-key/);
 });
 
+test("a version 1 database ends the HTTP start with exit 78 and the migrate step", dbTestOptions(), async () => {
+  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
+  await client.connect();
+  try {
+    await makeVersion1Database(client);
+    const run = runStart(testStartEnv());
+    assert.equal(run.status, 78, run.stderr);
+    assert.match(run.stderr, /OB_SCHEMA_OLD: .*version 1, .*needs version 2\..*npm run migrate/);
+  } finally {
+    await client.end();
+    await prepareTestDatabase();
+  }
+});
+
 test("the start line lists the door, its 5 tools and its scopes, and no database URL", dbTestOptions(), async () => {
   await prepareTestDatabase();
   // A free port: the configuration refuses port 0.
@@ -282,9 +297,9 @@ test("the start line lists the door, its 5 tools and its scopes, and no database
     assert.equal(line.doors[0].name, "private");
     assert.equal(line.doors[0].port, port);
     assert.equal(line.doors[0].tools.length, 5);
-    assert.deepEqual(line.doors[0].scopes, ["house", "work", "general"]);
+    assert.deepEqual(line.doors[0].scopes, ["house", "work", "career", "personal", "general"]);
     assert.equal(line.embedding_provider, "stub");
-    assert.equal(line.schema_version, 1);
+    assert.equal(line.schema_version, 2);
     assert.ok(!stderr.includes(process.env.TEST_DATABASE_URL!), "the database URL is not in stderr");
   } finally {
     child.kill();
