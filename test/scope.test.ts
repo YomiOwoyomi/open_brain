@@ -7,7 +7,7 @@ import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
 import { connectTools, captureStderr, type ToolClient } from "./helpers/mcp.js";
 import { closePool, countOtherModelRows, resolveDatabaseUrl, searchThoughts } from "../src/db.js";
 import { setTestEmbedder, stubEmbedding } from "../src/embeddings.js";
-import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, PUBLIC_ERROR_TEXT, MAX_TEXT, SCOPES, STDIO, type DoorProfile, type Scope } from "../src/tools.js";
+import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, PUBLIC_ERROR_TEXT, MAX_TEXT, MAX_NOTE_WORDS, SCOPES, STDIO, type DoorProfile, type Scope } from "../src/tools.js";
 
 const opts = dbTestOptions();
 
@@ -199,6 +199,87 @@ test("the tool list of stdio and the private door tells the client when to use e
   }
 });
 
+/** The end of the message for a refused note: what the client must do. */
+const DOC_STEP =
+  "Save the full note as a Google Doc in the Drive folder 'Open Brain Notes'. Then capture a short summary with the link of the document (OB_VALIDATION)";
+
+/** A text of n words. */
+const words = (n: number, separator = " ") => new Array(n).fill("word").join(separator);
+
+test("a note of 800 words is stored, and a note of 801 words is refused on each door that can capture", opts, async () => {
+  assert.equal(MAX_NOTE_WORDS, 800);
+  for (const p of [STDIO, PRIVATE, PUBLIC_CAPTURE]) {
+    await prepareTestDatabase();
+    await withTools(p, async (t) => {
+      const long = await t.call("capture_thought", { content: words(801), scope: "house" });
+      assert.equal(long.isError, true);
+      assert.ok(long.text.includes(`content is too long: 801 words. The limit is 800. ${DOC_STEP}`), long.text);
+      assert.equal(await count(), 0, "a refused note stores no row");
+      const ok = await t.call("capture_thought", { content: words(800), scope: "house" });
+      assert.equal(ok.isError, false, ok.text);
+      assert.equal(await count(), 1);
+    });
+  }
+});
+
+test("extra spaces, tabs and new lines do not change the word count", opts, async () => {
+  await prepareTestDatabase();
+  await withTools(PRIVATE, async (t) => {
+    const ok = await t.call("capture_thought", { content: `\n  ${words(800, " \r\n\t ")}  \n`, scope: "house" });
+    assert.equal(ok.isError, false, ok.text);
+    const long = await t.call("capture_thought", { content: words(801, "\n\n"), scope: "house" });
+    assert.match(long.text, /content is too long: 801 words\./);
+  });
+  assert.equal(await count(), 1);
+});
+
+test("a note above both limits gets the word message only", opts, async () => {
+  await prepareTestDatabase();
+  await withTools(PRIVATE, async (t) => {
+    const content = words(2000);
+    assert.ok(content.length > MAX_TEXT);
+    const res = await t.call("capture_thought", { content, scope: "house" });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /content is too long: 2000 words\. The limit is 800\./);
+    assert.equal(res.text.split("content is too long").length - 1, 1, "one message only");
+    assert.doesNotMatch(res.text, /characters/);
+  });
+  assert.equal(await count(), 0);
+});
+
+test("a query of more than 800 words still works", opts, async () => {
+  await prepareTestDatabase();
+  const query = words(900);
+  assert.ok(query.length <= MAX_TEXT);
+  const res = await withTools(PRIVATE, (t) => t.call("search_brain", { query, scope: "all" }));
+  assert.equal(res.isError, false, res.text);
+});
+
+test("the tool descriptions give the rule for long notes on each door", async () => {
+  for (const p of [STDIO, PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE]) {
+    const tools = await withTools(p, async (t) => (await t.client.listTools()).tools);
+    const search = tools.find((x) => x.name === "search_brain")!;
+    assert.ok(
+      search.description!.includes("If a result links to a Google Doc in 'Open Brain Notes' and you need the full text, open that document."),
+      p.name,
+    );
+    const capture = tools.find((x) => x.name === "capture_thought");
+    if (!capture) continue; // PUBLIC_READ has no capture tool.
+    assert.ok(
+      capture.description!.includes(
+        "A note has a maximum of 800 words. If a note is longer, save the full note as a Google Doc in the Drive folder 'Open Brain Notes'. " +
+          "Then capture a title, a short summary with the exact values, and the link of the document. " +
+          "If you can not make the document, tell the user. Do not cut or split the note.",
+      ),
+      p.name,
+    );
+    // The published schema has no maxLength, so the field description gives the two limits.
+    const content = capture.inputSchema.properties!.content as { description?: string; minLength?: number };
+    assert.match(content.description!, /800 words and 8192 characters/);
+    assert.equal(content.minLength, 1);
+  }
+});
+
 test("content and query: 8192 characters pass, 8193 fail with the actual length, and empty fails", opts, async () => {
   await prepareTestDatabase();
   await withTools(PRIVATE, async (t) => {
@@ -206,7 +287,8 @@ test("content and query: 8192 characters pass, 8193 fail with the actual length,
     assert.equal(ok.isError, false, ok.text);
     const long = await t.call("capture_thought", { content: "a".repeat(MAX_TEXT + 1), scope: "general" });
     assert.equal(long.isError, true);
-    assert.match(long.text, /content is too long: 8193 characters\. The limit is 8192 \(OB_VALIDATION\)/);
+    assert.ok(long.text.includes(`content is too long: 8193 characters. The limit is 8192. ${DOC_STEP}`), long.text);
+    assert.equal(long.text.split("content is too long").length - 1, 1, "one message only");
     const empty = await t.call("capture_thought", { content: "", scope: "general" });
     assert.equal(empty.isError, true);
     assert.match(empty.text, /content is empty/);

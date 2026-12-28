@@ -196,8 +196,14 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
   };
 }
 
-/** The maximum length of content and query: the length at which the embedders cut a text. */
+/** The maximum length of content and query in characters: the length at which the embedders cut a text. */
 export const MAX_TEXT = MAX_EMBED_INPUT;
+
+/** The maximum number of words in a note. A longer note goes into a Google Doc, and the brain stores a summary with its link. */
+export const MAX_NOTE_WORDS = 800;
+
+/** The Drive folder for the long notes. The client makes the document: the server does not connect to Google. */
+const NOTES_FOLDER = "Open Brain Notes";
 
 /** The maximum value of list_recent days (10 years). A larger value overflows the date math in Postgres. */
 export const MAX_DAYS = 3650;
@@ -247,16 +253,13 @@ function readScope(p: DoorProfile) {
     .describe(`The scope to read: ${p.allowedScopes.join(", ")} or all. ${scopeGuidance(p)}`);
 }
 
-/**
- * A text field with a length of 1 to `max` characters. The message names the
- * limit and the actual length. (A length counts UTF-16 units, as JavaScript does.)
- */
-function boundedText(field: string, max: number) {
+/** A text field with a minimum of 1 character, and the messages for a missing, a wrong and an empty value. */
+function requiredText(field: string) {
   return z
     .string({
       errorMap: (issue, ctx) => {
         if (issue.code === "too_big") {
-          return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${max} (OB_VALIDATION)` };
+          return { message: `${field} is too long: ${String(ctx.data).length} characters. The limit is ${issue.maximum} (OB_VALIDATION)` };
         }
         if (issue.code === "too_small") return { message: `${field} is empty. Give at least 1 character (OB_VALIDATION)` };
         if (issue.code === "invalid_type") {
@@ -267,8 +270,48 @@ function boundedText(field: string, max: number) {
         return { message: ctx.defaultError };
       },
     })
-    .min(1)
-    .max(max);
+    .min(1);
+}
+
+/**
+ * A text field with a length of 1 to `max` characters. The message names the
+ * limit and the actual length. (A length counts UTF-16 units, as JavaScript does.)
+ */
+function boundedText(field: string, max: number) {
+  return requiredText(field).max(max);
+}
+
+/** The number of words in a text. A word is a piece of text between white space. */
+function countWords(text: string): number {
+  return text.trim().split(/\s+/u).length;
+}
+
+/**
+ * The content field of capture_thought. A note above one of the two limits is
+ * refused, and the message tells the client to make a Google Doc.
+ *
+ * One check tests both limits, words first, so a refused note gets one message
+ * only. With .max() and a second check, zod gives two messages. For that
+ * reason the published schema has no maxLength, and the description gives the limits.
+ * The folder name has single quotes: the SDK shows the message as JSON, which
+ * puts a backslash before a double quote.
+ */
+function noteField() {
+  return requiredText("content")
+    .superRefine((text, ctx) => {
+      const words = countWords(text);
+      let excess: string;
+      if (words > MAX_NOTE_WORDS) excess = `${words} words. The limit is ${MAX_NOTE_WORDS}.`;
+      else if (text.length > MAX_TEXT) excess = `${text.length} characters. The limit is ${MAX_TEXT}.`;
+      else return;
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          `content is too long: ${excess} Save the full note as a Google Doc in the Drive folder '${NOTES_FOLDER}'. ` +
+          "Then capture a short summary with the link of the document (OB_VALIDATION)",
+      });
+    })
+    .describe(`The thought or note to save: a maximum of ${MAX_NOTE_WORDS} words and ${MAX_TEXT} characters`);
 }
 
 /** The supersedes field of capture_thought (only on a profile with allowSupersede). */
@@ -332,13 +375,16 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "Capture thought",
         description:
           "Save a thought into your Open Brain. The content is embedded and stored so it can be found by semantic search later. " +
-          `scope is required. ${scopeGuidance(p)} Optional: set source (e.g. 'cursor', 'claude', 'slack').`,
+          `scope is required. ${scopeGuidance(p)} Optional: set source (e.g. 'cursor', 'claude', 'slack'). ` +
+          `A note has a maximum of ${MAX_NOTE_WORDS} words. If a note is longer, save the full note as a Google Doc in the Drive folder '${NOTES_FOLDER}'. ` +
+          "Then capture a title, a short summary with the exact values, and the link of the document. " +
+          "If you can not make the document, tell the user. Do not cut or split the note.",
         // .strict(): an unknown key (for example a misspelled one) fails
         // validation. The public profile has no supersedes field, so a public
         // call that sends it fails and stores nothing.
         inputSchema: z
           .object({
-            content: boundedText("content", MAX_TEXT).describe("The thought or note to save"),
+            content: noteField(),
             scope: captureScope(p),
             source: sourceField(p),
             ...(p.allowSupersede ? { supersedes: SUPERSEDES_FIELD } : ({} as { supersedes?: typeof SUPERSEDES_FIELD })),
@@ -405,7 +451,8 @@ export function registerTools(server: McpServer, p: DoorProfile, ctx: RequestCon
         title: "Search brain",
         description:
           "Search your Open Brain by meaning. Give a natural language query (e.g. 'furnace filter size', 'meeting with Sarah'); returns the most relevant thoughts. " +
-          `scope is required. ${scopeGuidance(p)}`,
+          `scope is required. ${scopeGuidance(p)} ` +
+          `If a result links to a Google Doc in '${NOTES_FOLDER}' and you need the full text, open that document.`,
         inputSchema: z
           .object({
             query: boundedText("query", MAX_TEXT).describe("What to search for (by meaning)"),
