@@ -282,12 +282,22 @@ A migration is not undone. The earlier version can still use the table.
 
 **CAUTION:** Do not run `git pull` in this procedure. It can bring the new code back.
 
+With Docker Compose:
+
 1. Stop the server: `docker compose stop open_brain`.
 2. Check out the earlier commit: `git checkout <commit>`. The last version with 3 scopes is `472756a`.
 3. Build the image: `docker compose build open_brain`.
 4. Start the server: `docker compose up -d`.
 5. Read the start line in `docker compose logs open_brain`. If `scopes` has 3 values, the version with 3 scopes runs. `/healthz` can not show this, because the version number is the same.
 6. Before the next update, run `git checkout main`.
+
+Without Docker (stdio mode):
+
+1. Stop each MCP client that runs the server.
+2. Check out the earlier commit: `git checkout <commit>`.
+3. Install its packages: `npm ci`. This command also builds `dist/`.
+4. Start the clients. Ask one client to search with scope `career`. If the error lists `house, work, general`, the version with 3 scopes runs.
+5. Before the next update, run `git checkout main`.
 
 After a rollback to 3 scopes:
 
@@ -387,10 +397,11 @@ By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions)
 2. If the database has notes, make a backup. With Docker Compose, use the command in [Deploy a new version](#deploy-a-new-version). With another database, use `pg_dump`. Its version must be the same as the server version or newer:
 
    ```bash
+   umask 077
    pg_dump "postgresql://USER@HOST:PORT/DATABASE" -Fc -f /path/to/dumps/before-002.dump
    ```
 
-   The command asks for the password. The folder must be outside the repository, because a dump contains your notes. Make sure that the file is not empty. With Supabase, use the direct connection or the session pooler (port 5432), not the transaction pooler (port 6543).
+   `umask 077` lets only you read the file on Linux and macOS. On Windows, leave that line out and use a folder that only you can open. `pg_dump` asks for the password. The folder must be outside the repository, because a dump contains your notes. Make sure that the file is not empty. With Supabase, use the direct connection or the session pooler (port 5432), not the transaction pooler (port 6543).
 3. Run `npm run build`.
 4. Run `npm run migrate`. The output starts with `OK: applied migration 1, 2` on a new database, `OK: applied migration 2` on a database with migration 1, and `OK: the database is current` after that.
 5. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.
