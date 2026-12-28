@@ -200,7 +200,7 @@ function wrap<A>(tool: ToolName, p: DoorProfile, ctx: RequestContext, body: (arg
 export const MAX_TEXT = MAX_EMBED_INPUT;
 
 /** The maximum number of words in a note. A longer note goes into a Google Doc, and the brain stores a summary with its link. */
-export const MAX_NOTE_WORDS = 800;
+const MAX_NOTE_WORDS = 800;
 
 /** The Drive folder for the long notes. The client makes the document: the server does not connect to Google. */
 const NOTES_FOLDER = "Open Brain Notes";

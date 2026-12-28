@@ -7,7 +7,7 @@ import { dbTestOptions, prepareTestDatabase } from "./helpers/db.js";
 import { connectTools, captureStderr, type ToolClient } from "./helpers/mcp.js";
 import { closePool, countOtherModelRows, resolveDatabaseUrl, searchThoughts } from "../src/db.js";
 import { setTestEmbedder, stubEmbedding } from "../src/embeddings.js";
-import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, PUBLIC_ERROR_TEXT, MAX_TEXT, MAX_NOTE_WORDS, SCOPES, STDIO, type DoorProfile, type Scope } from "../src/tools.js";
+import { PRIVATE, PUBLIC_READ, PUBLIC_CAPTURE, PUBLIC_ERROR_TEXT, MAX_TEXT, SCOPES, STDIO, type DoorProfile, type Scope } from "../src/tools.js";
 
 const opts = dbTestOptions();
 
@@ -207,7 +207,6 @@ const DOC_STEP =
 const words = (n: number, separator = " ") => new Array(n).fill("word").join(separator);
 
 test("a note of 800 words is stored, and a note of 801 words is refused on each door that can capture", opts, async () => {
-  assert.equal(MAX_NOTE_WORDS, 800);
   for (const p of [STDIO, PRIVATE, PUBLIC_CAPTURE]) {
     await prepareTestDatabase();
     await withTools(p, async (t) => {
