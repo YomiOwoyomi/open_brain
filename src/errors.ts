@@ -20,10 +20,31 @@ export const ERROR_CODES = [
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 /**
+ * Replace each text that looks like an API key with "[redacted]".
+ *
+ * An error of a library can quote the key that it used. The error text goes
+ * into a log or a tool result, so the key must not stay in it. The patterns
+ * are wide on purpose: a removed word costs less than a key in a log.
+ */
+export function redactKeys(text: string): string {
+  return (
+    text
+      // The value of an Authorization header, of any type.
+      .replace(/\b(Bearer)\s+[A-Za-z0-9._~+\/=*-]{8,}/gi, "$1 [redacted]")
+      // An OpenAI key. OpenAI quotes a key with stars in the middle, so * is permitted.
+      // The text before it must not be a letter or a digit ("task-management" is not a key).
+      .replace(/(?<![A-Za-z0-9])sk-[A-Za-z0-9_*-]{8,}/g, "[redacted]")
+      // A Google key.
+      .replace(/AIza[A-Za-z0-9_*-]{8,}/g, "[redacted]")
+  );
+}
+
+/**
  * An error with a stable code.
  *
  * `message` must hold no secret, no row content and no query text, because
- * the tool wrapper writes it to stderr and to the tool result.
+ * the tool wrapper writes it to stderr and to the tool result. The
+ * constructor removes key-like text, so no caller can forget it.
  * `next` is the next step for the user, for example "Run: npm run migrate".
  */
 export class ObError extends Error {
@@ -31,7 +52,7 @@ export class ObError extends Error {
   readonly next: string | null;
 
   constructor(code: ErrorCode, message: string, next: string | null = null) {
-    super(message);
+    super(redactKeys(message));
     this.name = "ObError";
     this.code = code;
     this.next = next;

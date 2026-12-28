@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
-import { ObError } from "./errors.js";
+import { ObError, redactKeys } from "./errors.js";
 
 export type Provider = "openai" | "google" | "ollama" | "stub";
 
@@ -187,8 +187,8 @@ function embeddingError(provider: Provider | "test", err: unknown, timedOut: boo
   const model = provider === "test" ? "test" : MODELS[provider];
   let reason: string;
   if (timedOut) reason = `no answer in ${Math.round(timeoutMs / 1000)} seconds`;
-  else if (err instanceof Error) reason = err.message.split("\n")[0].slice(0, 200);
-  else reason = String(err).slice(0, 200);
+  // Redact before the cut: a key that the cut makes short does not look like a key.
+  else reason = redactKeys(err instanceof Error ? err.message.split("\n")[0] : String(err)).slice(0, 200);
   let next: string;
   if (provider === "ollama") {
     next = "Check that Ollama runs and that OLLAMA_HOST is correct.";

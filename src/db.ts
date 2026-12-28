@@ -1,7 +1,7 @@
 import pg from "pg";
 import pgvector from "pgvector/pg";
 import type { Pool } from "pg";
-import { ObError } from "./errors.js";
+import { ObError, redactKeys } from "./errors.js";
 import { REQUIRED_SCHEMA_VERSION, readSchemaVersion } from "./migrate.js";
 import { candidateCount, escapeLike, fuseResults, partTokens, toTsQuery, wordTokens } from "./search.js";
 
@@ -204,7 +204,7 @@ function getPool(): Pool {
     // An idle connection can fail (for example, when Postgres restarts).
     // Without this handler the error would stop the whole process.
     pool.on("error", (err) => {
-      console.error(`Database pool error: ${err.message}`);
+      console.error(`Database pool error: ${redactKeys(err.message)}`);
     });
     // A connection that is in use can fail too (for example, Postgres ends it
     // during a query). The query gets the error, but the client can also emit
@@ -212,7 +212,7 @@ function getPool(): Pool {
     // would stop the whole process, so each new connection gets one.
     pool.on("connect", (client) => {
       client.on("error", (err) => {
-        console.error(`Database connection error: ${err.message}`);
+        console.error(`Database connection error: ${redactKeys(err.message)}`);
       });
     });
   }
