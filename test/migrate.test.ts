@@ -46,6 +46,21 @@ test("the highest migration file is the version that the code needs", () => {
   assert.equal(Math.max(...versions), REQUIRED_SCHEMA_VERSION);
 });
 
+test("the migrations on an empty database apply versions 1 and 2, and the new scopes work", dbTestOptions(), async () => {
+  try {
+    await withClient(async (c) => {
+      await dropAll(c);
+      assert.deepEqual(await applyMigrations(c), { applied: [1, 2], labeled: 0 });
+      assert.equal(await readSchemaVersion(c), 2);
+      for (const scope of SCOPES) {
+        await c.query("INSERT INTO thoughts (content, embedding, scope) VALUES ('x', $1::vector, $2)", [vector(768), scope]);
+      }
+    });
+  } finally {
+    await prepareTestDatabase();
+  }
+});
+
 test("a second run gives no error and no change, and schema_migrations has version 2", dbTestOptions(), async () => {
   await prepareTestDatabase();
   await withClient(async (c) => {
