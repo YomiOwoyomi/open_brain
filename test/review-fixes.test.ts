@@ -91,7 +91,7 @@ test("listMigrations refuses a bad file name and a repeated version", () => {
   }
 });
 
-test("two parallel migrate runs apply version 1 once", opts, async () => {
+test("two parallel migrate runs apply each version once", opts, async () => {
   const a = new pg.Client({ connectionString: resolveDatabaseUrl() });
   const b = new pg.Client({ connectionString: resolveDatabaseUrl() });
   try {

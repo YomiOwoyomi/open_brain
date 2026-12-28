@@ -225,10 +225,8 @@ const SCOPE_USE: Record<Scope, string> = {
  * door, so a public door does not tell a client about a scope that it refuses.
  */
 function scopeGuidance(p: DoorProfile): string {
-  const uses = p.allowedScopes.map((s) => `\`${s}\` for ${SCOPE_USE[s]}`);
-  const last = uses.pop();
-  // Two items get "a and b". Three or more get "a, b, and c".
-  const list = uses.length > 1 ? `${uses.join(", ")}, and ${last}` : [...uses, last].join(" and ");
+  // ListFormat gives "a and b" for two items, and "a, b, and c" for three or more.
+  const list = new Intl.ListFormat("en").format(p.allowedScopes.map((s) => `\`${s}\` for ${SCOPE_USE[s]}`));
   return `Use ${list}. Use \`all\` only when the user asks across topics.`;
 }
 

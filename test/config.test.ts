@@ -21,10 +21,9 @@ import {
   START_RETRY_INTERVAL_MS,
   type StartDeps,
 } from "../src/config.js";
-import pg from "pg";
 import { ObError } from "../src/errors.js";
-import { closePool, readVectorDims, resolveDatabaseUrl } from "../src/db.js";
-import { dbTestOptions, makeVersion1Database, prepareTestDatabase } from "./helpers/db.js";
+import { closePool, readVectorDims } from "../src/db.js";
+import { dbTestOptions, makeVersion1Database, prepareTestDatabase, withClient } from "./helpers/db.js";
 
 after(closePool);
 
@@ -251,15 +250,12 @@ test("a vector column of another size ends the start with exit 78", dbTestOption
 });
 
 test("a version 1 database ends the HTTP start with exit 78 and the migrate step", dbTestOptions(), async () => {
-  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
-  await client.connect();
   try {
-    await makeVersion1Database(client);
+    await withClient(makeVersion1Database);
     const run = runStart(testStartEnv());
     assert.equal(run.status, 78, run.stderr);
     assert.match(run.stderr, /OB_SCHEMA_OLD: .*version 1, .*needs version 2\..*npm run migrate/);
   } finally {
-    await client.end();
     await prepareTestDatabase();
   }
 });

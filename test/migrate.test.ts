@@ -10,8 +10,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
-import { dbTestOptions, makeVersion1Database, prepareTestDatabase } from "./helpers/db.js";
-import { checkSchemaVersion, closePool, resolveDatabaseUrl } from "../src/db.js";
+import { dbTestOptions, makeVersion1Database, prepareTestDatabase, withClient } from "./helpers/db.js";
+import { checkSchemaVersion, closePool } from "../src/db.js";
 import { applyMigrations, listMigrations, readSchemaVersion, REQUIRED_SCHEMA_VERSION } from "../src/migrate.js";
 import { ObError } from "../src/errors.js";
 import { SCOPES } from "../src/tools.js";
@@ -21,17 +21,6 @@ const ROOT = join(import.meta.dirname, "..");
 after(async () => {
   await closePool();
 });
-
-/** Run fn with one connected client of the test database. */
-async function withClient<T>(fn: (c: pg.Client) => Promise<T>): Promise<T> {
-  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
-  await client.connect();
-  try {
-    return await fn(client);
-  } finally {
-    await client.end();
-  }
-}
 
 /** A text picture of the thoughts table: its columns, constraints and indexes. */
 async function schemaPicture(c: pg.Client): Promise<string> {

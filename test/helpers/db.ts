@@ -56,6 +56,17 @@ export async function prepareTestDatabase(env: NodeJS.ProcessEnv = process.env):
   }
 }
 
+/** Run fn with one connected client of the test database. */
+export async function withClient<T>(fn: (c: pg.Client) => Promise<T>): Promise<T> {
+  const client = new pg.Client({ connectionString: resolveDatabaseUrl() });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end();
+  }
+}
+
 /**
  * Make a version 1 database: drop the tables, apply the base schema and
  * migration 001 only, and record version 1. The caller must run

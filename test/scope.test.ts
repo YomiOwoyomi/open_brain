@@ -87,11 +87,6 @@ test("each scope returns only its rows, and all returns each scope", opts, async
   await prepareTestDatabase();
   await captureEachScope();
   await withTools(PRIVATE, async (t) => {
-    const work = await t.call("search_brain", { query: "furnace filter", scope: "work" });
-    assert.doesNotMatch(work.text, /furnace/);
-    assert.match(work.text, /sprint review/);
-    const house = await t.call("search_brain", { query: "birthday card", scope: "house" });
-    assert.doesNotMatch(house.text, /birthday/);
     // Each scope alone returns its one row, and the query words of another scope change nothing.
     for (const s of SCOPES) {
       const one = await t.call("search_brain", { query: "furnace interview dentist", scope: s });
@@ -102,9 +97,6 @@ test("each scope returns only its rows, and all returns each scope", opts, async
     const all = await t.call("search_brain", { query: "anything", scope: "all" });
     assert.deepEqual(scopesIn(all.text), [...SCOPES].sort());
     assert.deepEqual(scopesIn((await t.call("list_recent", { scope: "all" })).text), [...SCOPES].sort());
-    const recent = await t.call("list_recent", { scope: "general" });
-    assert.match(recent.text, /birthday/);
-    assert.doesNotMatch(recent.text, /furnace|sprint/);
   });
 });
 
