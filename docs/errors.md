@@ -41,7 +41,7 @@ Fix: run `npm run migrate`. The command is safe to run again: it applies only th
 
 ## OB_VALIDATION
 
-The tool input is not correct. For example, `scope` is missing or has a value that the door does not permit, or a text is too long.
+The tool input is not correct. For example, `scope` is missing or has a value that the door does not permit, a text is too long, or `supersedes` names a fact of another scope.
 
 Fix: correct the input as the message tells you, then call the tool again. Nothing was stored.
 
@@ -88,6 +88,8 @@ Fix: read the current fact first. Do not try again with the same id.
 
 An error that has no other code. For a database error, the message has the SQLSTATE and the constraint name only, for example `Database error 23514 (constraint thoughts_scope_check).`. The database message is not shown, because it can quote an input value.
 
-Fix: look up the SQLSTATE in the Postgres documentation. If the cause is not clear, open an issue with the code and the message.
+If the constraint is `thoughts_scope_check`, the database can have an old schema. Run `npm run migrate`. The stdio mode has no schema check at start, so this error can occur there.
+
+Fix for another error: look up the SQLSTATE in the Postgres documentation. If the cause is not clear, open an issue with the code and the message.
 
 For a capture, the result is unknown. Run `list_recent` before you try again.

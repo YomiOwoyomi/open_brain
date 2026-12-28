@@ -192,7 +192,7 @@ You need Docker with Compose, and Tailscale on the home server.
    - `POSTGRES_PASSWORD`: a long password of letters and digits only.
    - `EMBEDDING_PROVIDER=ollama`.
 3. Start the database: `docker compose up -d postgres`.
-4. Apply the schema: `docker compose run --rm open_brain npm run migrate`. The output is `OK: applied migration 1`.
+4. Apply the schema: `docker compose run --rm open_brain npm run migrate`. The output starts with `OK: applied migration 1, 2`.
 5. Start the stack: `docker compose up -d`.
 6. Pull the embedding model: `docker compose exec ollama ollama pull nomic-embed-text`.
 7. Make sure that the door is ready: `curl http://<tailnet-ip>:8787/readyz`. The result is `{"status":"ready",...}`.
@@ -232,7 +232,9 @@ claude mcp add --transport http --scope user open-brain http://<tailnet-ip>:8787
 
 **Phone:** the phone app connects through the Anthropic cloud, which can not reach the tailnet. A later release adds a public door for the phone.
 
-Each client must give `scope` in `capture_thought`, `search_brain` and `list_recent`. Add a line to the instructions of each client, for example: "Use scope house for home facts and work for project facts."
+Each client must give `scope` in `capture_thought`, `search_brain` and `list_recent`. Add this text to the instructions of each client, then restart the client:
+
+> Use scope house for home facts, work for project facts, career for the job search, personal for private facts such as family and health, and general for other facts that are not private. Use all only when I ask across topics.
 
 ### If the private door does not connect
 
@@ -254,16 +256,45 @@ Do these checks in order:
 1. Run `git pull`.
 2. Stop the server: `docker compose stop open_brain`. An old server process can hold a lock on the table, and `npm run migrate` stops after a 10-second lock wait.
 3. Build the image: `docker compose build open_brain`.
-4. Apply the migrations: `docker compose run --rm open_brain npm run migrate`. A run also labels the rows that an old process stored with no model.
-5. Start the server: `docker compose up -d`.
-6. Restart each MCP client.
-7. Check the door:
-   1. `curl http://<tailnet-ip>:8787/healthz` shows the new version.
+4. If the database has notes and the new version has a new migration, make a backup (see below).
+5. Apply the migrations: `docker compose run --rm open_brain npm run migrate`. A run also labels the rows that an old process stored with no model.
+6. Start the server: `docker compose up -d`.
+7. If the scopes changed, update the instructions of each MCP client. Then restart each client.
+8. Check the door:
+   1. `curl http://<tailnet-ip>:8787/healthz` shows the version of `package.json`. If the update did not change that number, read `scopes` in the start line of `docker compose logs open_brain`.
    2. `curl http://<tailnet-ip>:8787/readyz` shows `ready`.
    3. `brain_stats` in a client shows the count that you expect.
    4. A search for a known part number (for example `20x25x1`) returns the fact first.
 
-To roll back, check out the earlier tag, then do steps 2, 3 and 5. A migration is not undone: each migration adds columns only, so the earlier version can still read the table.
+**Backup before a migration.** Use a folder outside the repository, because a dump contains your notes:
+
+```bash
+umask 077
+docker compose exec -T postgres pg_dump -U open_brain -d open_brain -Fc > /path/to/dumps/before-002.dump
+ls -l /path/to/dumps/before-002.dump
+```
+
+Make sure that the file is not empty.
+
+### Roll back to an earlier version
+
+A migration is not undone. The earlier version can still use the table.
+
+**CAUTION:** Do not run `git pull` in this procedure. It can bring the new code back.
+
+1. Stop the server: `docker compose stop open_brain`.
+2. Check out the earlier commit: `git checkout <commit>`. The last version with 3 scopes is `472756a`.
+3. Build the image: `docker compose build open_brain`.
+4. Start the server: `docker compose up -d`.
+5. Read the start line in `docker compose logs open_brain`. If `scopes` has 3 values, the version with 3 scopes runs. `/healthz` can not show this, because the version number is the same.
+6. Before the next update, run `git checkout main`.
+
+After a rollback to 3 scopes:
+
+- The rows with `career` and `personal` stay in the database, but the server does not show them. They show again after the next update.
+- A client can store a private fact in `general`, because `personal` does not exist. Review the `general` rows again (see the caution in [MCP tools](#mcp-tools)).
+
+**CAUTION:** Do not put the old scope check back while `career` or `personal` rows exist. The command fails until each such row has another scope.
 
 ### Start at boot and backups
 
@@ -287,7 +318,7 @@ See "Tests" in [AGENTS.md](AGENTS.md) for the rules.
 | Tool | Purpose |
 |------|--------|
 | **capture_thought** | Save a thought (`content`, required `scope`, optional `source`). It is embedded and stored. Returns the row id and the scope. Optional `supersedes` (private door and stdio only): the id of a fact that the new fact replaces. The old fact becomes invalid in the same transaction. If the id is unknown or already invalid, the call fails and stores nothing. |
-| **search_brain** | Hybrid search in one scope: by meaning (vector) and by text (e.g. “career change”, “What size is 20x25x1?”). A row that contains a part number of the query comes first. If the embedding fails, the result has the text matches only, with a note on the first line. Each result includes its scope and its row id. |
+| **search_brain** | Hybrid search in one scope: by meaning (vector) and by text (e.g. “furnace filter size”, “What size is 20x25x1?”). A row that contains a part number of the query comes first. If the embedding fails, the result has the text matches only, with a note on the first line. Each result includes its scope and its row id. |
 | **list_recent** | List recent thoughts of one scope (optional: last N days). Each result includes its scope and its row id. |
 | **brain_stats** | Count of thoughts and activity in the last 7 and 30 days. |
 | **invalidate_thought** | Soft-delete a thought by id. It stops appearing in `search_brain`, `list_recent`, and `brain_stats`. The row is hidden, not deleted — reversible in SQL if needed. |
@@ -298,10 +329,14 @@ See "Tests" in [AGENTS.md](AGENTS.md) for the rules.
 |---|---|
 | `house` | Home facts, for example filter sizes and part numbers. |
 | `work` | Project facts. |
-| `general` | Each other fact. A row from before the migration gets `general`. |
+| `career` | Job search, applications, interviews, skills and career goals. |
+| `personal` | Family, health and other private facts of life. |
+| `general` | Each other fact that is not private. A row from before migration 1 has `general`. |
 | `all` | Search and list only: each scope. Use it only when the user asks across topics. |
 
-**CAUTION: Check your old rows before a later version opens the public door.** The public door (a later phase) can read `house` and `general`. Each row from before the migration gets `general`, so an old private or work note could show on the phone. Move such rows to `work` first.
+To move a fact to another scope, capture it again with the new scope and with no `supersedes`. Then call `invalidate_thought` with the old id.
+
+**CAUTION: Review each `general` row before a later version opens the public door.** The public door (a later phase) can read `house` and `general`, so a private note in `general` could show on the phone. Review each valid `general` row, not only the old ones, because a client can store a private fact there at any time. Move each private row to `personal`, `career` or `work`.
 
 Limits: `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. The limit counts UTF-16 units, as JavaScript does.
 
@@ -319,7 +354,7 @@ By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions)
 
 1. Make sure that `DATABASE_URL` in `.env` names the correct database, and that `EMBEDDING_PROVIDER` is set (`openai`, `google` or `ollama`). The command refuses to run with no provider, because the provider selects the vector size of a new table.
 2. Run `npm run build`.
-3. Run `npm run migrate`. The output is `OK: applied migration 1` the first time, and `OK: the database is current` after that.
+3. Run `npm run migrate`. The output starts with `OK: applied migration 1, 2` on a new database, `OK: applied migration 2` on a database with migration 1, and `OK: the database is current` after that.
 4. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.
 
 Each run of `npm run migrate` gives a model to each row that has none, if the vector size of the row is the size of the active provider. It uses the model of the active provider (`EMBEDDING_PROVIDER`), so run it with the provider that made the old rows. A row of another vector size keeps no model.

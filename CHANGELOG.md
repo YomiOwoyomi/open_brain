@@ -6,24 +6,29 @@ Each release has one entry. The newest entry is first.
 
 ### Breaking changes
 
-- `capture_thought`, `search_brain` and `list_recent` require `scope`. The values are `house`, `work` and `general`. Search and list also accept `all`. A call with no `scope` fails with a message that lists the values.
+- `capture_thought`, `search_brain` and `list_recent` require `scope`. The values are `house`, `work`, `career`, `personal` and `general`. Search and list also accept `all`. A call with no `scope` fails with a message that lists the values.
 - Each tool rejects an unknown key, for example a misspelled one. Before, the server removed the key with no message.
 - `content` and `query` have 1 to 8192 characters, and `source` has a maximum of 64 characters. `limit` and `days` must be whole numbers, and `days` has a maximum of 3650.
 - `EMBEDDING_PROVIDER=stub` needs `OPEN_BRAIN_TEST=1`.
 - `EMBEDDING_PROVIDER` rejects an unknown value with `OB_CONFIG_INVALID`. Before, an unknown value used OpenAI with no message.
 - The server needs Node.js 22 or later (`engines >=22`).
-- The database needs migration 1. Run `npm run build`, then `npm run migrate`. `npm run migrate` needs `EMBEDDING_PROVIDER` in `.env`.
+- The database needs migrations 1 and 2. Run `npm run build`, then `npm run migrate`. `npm run migrate` needs `EMBEDDING_PROVIDER` in `.env`.
 
 What to do after the update:
 
 1. Run `npm run build`.
-2. Run `npm run migrate`. Each existing row gets `scope = general`.
-3. Update the capture instructions of each client, so that each call gives `scope`.
+2. If the database has notes, make a backup. See "Deploy a new version" in the README.
+3. Run `npm run migrate`. Migration 1 gives `scope = general` to each row that has no scope. Migration 2 changes no row.
+4. Update the instructions of each client with the 5 scopes, so that each call gives `scope`. Then restart the client.
+5. Review each `general` row, and move private facts to `personal`, `career` or `work`. A later release opens a public door that can read `house` and `general`.
+
+To go back to an earlier version, see "Roll back to an earlier version" in the README. A migration is not undone.
 
 ### Added
 
 - `npm run migrate` and the table `schema_migrations`. The command applies only the migrations that are not recorded.
 - The columns `scope`, `embedding_model`, `content_tsv` and `superseded_by`.
+- The scopes `career` (job search) and `personal` (private facts such as family and health), with migration 2. The public door profiles do not permit them.
 - Error codes (`OB_...`) at the start of each tool error. See `docs/errors.md`.
 - A 15-second timeout for each embedding call. The OpenAI call retries one time (before, two times).
 - The `stub` embedding provider for tests.
@@ -44,6 +49,8 @@ What to do after the update:
 - A database error shows the SQLSTATE and the constraint name only, never the database message.
 - A capture error after a lost connection or a database error (`OB_DB_UNAVAILABLE`, `OB_INTERNAL`) says that the result is unknown, not "Nothing was stored."
 - `brain_stats` counts only the scopes of the door.
+- The tool descriptions tell the client when to use each scope, and name only the scopes of the door.
+- A `supersedes` id of a fact in another scope still fails. The message now tells the client how to move the fact to another scope.
 
 ### Security
 
