@@ -18,7 +18,7 @@ Each release has one entry. The newest entry is first.
 What to do after the update:
 
 1. Run `npm run build`.
-2. If the database has notes, make a backup. See "Deploy a new version" in the README.
+2. If the database has notes, make a backup. See "Migrations" in the README.
 3. Run `npm run migrate`. Migration 1 gives `scope = general` to each row that has no scope. Migration 2 changes no row.
 4. Update the instructions of each client with the 5 scopes, so that each call gives `scope`. Then restart the client.
 5. Review each `general` row, and move private facts to `personal`, `career` or `work`. A later release opens a public door that can read `house` and `general`.

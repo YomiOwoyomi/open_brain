@@ -384,9 +384,16 @@ By default the server uses **OpenAI `text-embedding-3-small`** (1536 dimensions)
 `npm run migrate` applies the schema file of the provider and each file in `migrations/` that the table `schema_migrations` does not record. It is safe to run again. Run `npm run build` first, because the script uses `dist/`. If an old server process holds a lock on the table, the run stops after 10 seconds: stop the old process, then run it again.
 
 1. Make sure that `DATABASE_URL` in `.env` names the correct database, and that `EMBEDDING_PROVIDER` is set (`openai`, `google` or `ollama`). The command refuses to run with no provider, because the provider selects the vector size of a new table.
-2. Run `npm run build`.
-3. Run `npm run migrate`. The output starts with `OK: applied migration 1, 2` on a new database, `OK: applied migration 2` on a database with migration 1, and `OK: the database is current` after that.
-4. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.
+2. If the database has notes, make a backup. With Docker Compose, use the command in [Deploy a new version](#deploy-a-new-version). With another database, use `pg_dump`. Its version must be the same as the server version or newer:
+
+   ```bash
+   pg_dump "postgresql://USER@HOST:PORT/DATABASE" -Fc -f /path/to/dumps/before-002.dump
+   ```
+
+   The command asks for the password. The folder must be outside the repository, because a dump contains your notes. Make sure that the file is not empty. With Supabase, use the direct connection or the session pooler (port 5432), not the transaction pooler (port 6543).
+3. Run `npm run build`.
+4. Run `npm run migrate`. The output starts with `OK: applied migration 1, 2` on a new database, `OK: applied migration 2` on a database with migration 1, and `OK: the database is current` after that.
+5. Restart each MCP client that runs the server (for example Claude Desktop). An old server process stores rows with no model, and the vector search does not see them. A second run of `npm run migrate` labels such rows.
 
 Each run of `npm run migrate` gives a model to each row that has none, if the vector size of the row is the size of the active provider. It uses the model of the active provider (`EMBEDDING_PROVIDER`), so run it with the provider that made the old rows. A row of another vector size keeps no model.
 
