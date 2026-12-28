@@ -55,7 +55,7 @@ Fix: do not cut or split the note. Save it as a Google Doc, then capture a point
 
 ## OB_EMBEDDING_UNAVAILABLE
 
-The embedding call failed or took more than 15 seconds. The message names the provider and the model.
+The embedding call failed or took more than 15 seconds. The message names the provider and the model. If the provider quotes your API key, the message shows `[redacted]` in its place.
 
 Fix:
 - Ollama: make sure that Ollama runs and that `OLLAMA_HOST` is correct. If the status is `404`, pull the model: `docker compose exec ollama ollama pull nomic-embed-text`.

@@ -31,6 +31,7 @@ To go back to an earlier version, see "Roll back to an earlier version" in the R
 - The columns `scope`, `embedding_model`, `content_tsv` and `superseded_by`.
 - The scopes `career` (job search) and `personal` (private facts such as family and health), with migration 2. The public door profiles do not permit them.
 - Error codes (`OB_...`) at the start of each tool error. See `docs/errors.md`.
+- Text that looks like an API key (`sk-...`, `AIza...`, `Bearer ...`) becomes `[redacted]` in the errors and the logs of the server.
 - A 15-second timeout for each embedding call. The OpenAI call retries one time (before, two times).
 - The `stub` embedding provider for tests.
 - `supersedes` on `capture_thought` (private door and stdio): the new fact replaces an old fact in one transaction. The errors are `OB_SUPERSEDE_NOT_FOUND`, `OB_SUPERSEDE_INVALID` and `OB_SUPERSEDE_CONFLICT`.

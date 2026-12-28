@@ -29,7 +29,7 @@ import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middlewar
 import { registerTools, PRIVATE, type CallRecord, type DoorProfile, type RequestContext } from "./tools.js";
 import { closePool, checkSchemaVersion, countOtherModelRows } from "./db.js";
 import { embed, getEmbeddingModelName } from "./embeddings.js";
-import { classifyError, type ErrorCode } from "./errors.js";
+import { classifyError, redactKeys, type ErrorCode } from "./errors.js";
 import { VERSION } from "./version.js";
 import { parseHostList } from "./config.js";
 
@@ -336,10 +336,10 @@ export function createDoorApp(options: DoorOptions): Express {
   return app;
 }
 
-/** The first line of an error message, for the log. */
+/** The first line of an error message, with no key-like text. */
 function firstLine(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
-  return message.split("\n")[0];
+  return redactKeys(message.split("\n")[0]);
 }
 
 /** Handle one POST /mcp with a new server, transport and ctx. */

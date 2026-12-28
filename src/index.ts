@@ -15,7 +15,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { registerTools, STDIO, PRIVATE, NOOP_CONTEXT } from "./tools.js";
 import { startDoors, stderrJsonLog, type RunningDoors } from "./http.js";
 import { checkHttpConfig, formatProblem, runStartChecks, DEFAULT_START_DEPS, isConfigExit } from "./config.js";
-import { classifyError, docsLink } from "./errors.js";
+import { classifyError, docsLink, redactKeys } from "./errors.js";
 import { closePool } from "./db.js";
 import { VERSION } from "./version.js";
 
@@ -91,6 +91,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("Open Brain MCP server error:", err instanceof Error ? err.message : err);
+  console.error("Open Brain MCP server error:", redactKeys(err instanceof Error ? err.message : String(err)));
   process.exit(1);
 });
