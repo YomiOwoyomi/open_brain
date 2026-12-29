@@ -239,8 +239,8 @@ The builder made these decisions on 2026-11-12, after the implementation plan co
 
 ## Open Questions
 
-1. Which tunnel for Phase 2: Tailscale Funnel (no domain name, no sign-in layer) or Cloudflare Tunnel (needs a domain name, has an access layer)? Phase 0b gives the answer.
-2. Which identity provider? Phase 0b gives the answer. The design does not name one because the connector requirements are not confirmed.
+1. Which tunnel for Phase 2: Tailscale Funnel (no domain name, no sign-in layer) or Cloudflare Tunnel (needs a domain name, has an access layer)? Phase 0b gives the answer. **Answer (Phase 0b, 2026-12-28): Tailscale Funnel.** The Claude connector signed in and called a tool through Funnel, with OAuth in `src/auth.ts`. The Cloudflare fallback is not necessary.
+2. Which identity provider? Phase 0b gives the answer. The design does not name one because the connector requirements are not confirmed. **Answer (Phase 0b, 2026-12-28): WorkOS AuthKit.** It issues `RS256` JWTs, publishes its key set, sets the audience to the resource address through a resource indicator, and accepts the Claude connector through CIMD. The plan has the full record ("Phase 0b result").
 3. Is Ollama fast enough on the CPU of the home server? Measure the time of one embedding call in Phase 1.
 4. Does the builder send the HTTP transport to the upstream repository as a pull request?
 5. The mobile connector setup is in beta. If it fails, add the connector on the web and use it from the phone.

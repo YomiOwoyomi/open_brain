@@ -427,6 +427,31 @@ The private door runs on the home server since 2026-12-28. The owner made the tw
 
 - G46. Scopes for the phone (owner decision, 2026-12-28; it replaces taste decision d4). The public door reads `house`, `general` and `career`. It does not read `work` (decided 2026-11-17) or `personal`. The reason: the owner wants home facts and job-search facts on the phone, and `personal` is the most private scope. On `main`, `PUBLIC_READ.allowedScopes` in `src/tools.ts` is still `["house", "general"]`. Task U2 changes it to `["house", "general", "career"]` and updates the tests of the scope list, the "Scopes searched" line and the stats by scope. `PUBLIC_CAPTURE` copies the list of `PUBLIC_READ`, so task C1 must confirm with the owner if a capture from the phone can use `career`.
 - G47. Result of task U0 (owner task, 2026-12-28). The count of valid `general` rows that are older than the `applied_at` of version 1 is 0, because the database started empty. A full review of each valid `general` row, with no date filter, found 1 row: the summary of a public football newsletter. It has no private or work facts, and the owner chose to keep it in `general`. No row moved. Before the public door goes live, review the `general` rows again, because new rows can arrive during the use check.
+
+### Phase 0b result (sign-in spike S0b, 2026-12-28)
+
+The owner and Claude ran the spike on the home server (`spike/phase-0-reach`, commit `58ebf53`). Phase 0b passed, so the result is path (a): continue with Phase 2 after the use check. The log held header names, claim names and yes/no flags only. It was deleted after the run. The tunnel was open for about 9 minutes.
+
+| Check | Result |
+|---|---|
+| Identity provider | WorkOS AuthKit, staging environment |
+| The sign-in page of AuthKit opened from the connector | Yes |
+| Claude web: `brain_stats` result after the sign-in | Yes, with zero counts |
+| Phone app: `brain_stats` result | Yes, with zero counts and no new sign-in |
+| Client registration that worked | CIMD (the form showed "Claude's OAuth client (CIMD)"). DCR was on as a backup and was not used. |
+| Paths that the connector requested, with status | Probe: `POST /mcp` 401, then `GET /.well-known/oauth-protected-resource/mcp` 200. After the sign-in: `POST /mcp` with a token, 200 and 202, with a 400 before some steps. No request for `/.well-known/oauth-protected-resource` and none for `/.well-known/oauth-authorization-server`. |
+| `SPIKE_PROXY_AS_METADATA=1` was necessary | No |
+| Token algorithm and claim names | `RS256` with a `kid`. Claims: `aud`, `auth_time`, `client_id`, `exp`, `iat`, `iss`, `jti`, `scope`, `sid`, `sub` |
+| Issuer, audience and subject match | Yes. One audience value. |
+| Token lifetime at the first call | 299 seconds |
+| The connector form has a custom header field (E6) | Yes: "Add extra header" under "Other options" |
+| Tunnel closed in the same hour | Yes |
+
+Phase 0b acceptance criteria 1 to 4 are met. Criterion 2: the design document now names the provider (open questions 1 and 2).
+
+- G48. Provider and client registration (tasks U1 and U2). The public door uses WorkOS AuthKit with CIMD. The owner turns on "Allow registration with CIMD" in the dashboard (Connect, Configuration, MCP), and sets the resource indicator `https://<funnel-host>/mcp` as the default. DCR can stay on as a backup. The key set is at `https://<authkit-domain>/oauth2/jwks`. U1 takes `src/auth.ts` from the spike branch with no change to the token checks: the spike proved the issuer, audience and subject checks with a real token. The token has the claims `client_id`, `scope` and `sid` too. The verifier does not need them.
+- G49. Paths and metadata (task U2). The connector read only the metadata form with the `/mcp` suffix. It went to AuthKit for the provider metadata, so the public door does not serve `/.well-known/oauth-authorization-server`. Keep the root form of the metadata route, because the MCP specification permits it and it costs nothing. Each `400` came just before a `200` for the same step, as in G16 and G35.
+- G50. Facts for the deploy of the public door (owner tasks). `tailscale funnel` needs sudo on the home server ("serve config denied" with no sudo). The owner runs `sudo tailscale funnel --bg 8788` for the public door, and `sudo tailscale funnel reset` to close it. Do not set a Tailscale operator for this. The spike used port 8789, because the production Compose stack already publishes `127.0.0.1:8788` for the public door. The connector form offers a static header (E6), so path (b) stays possible as a fallback, but OAuth is the design. No scanner request reached the spike in the 9 minutes.
 ## Review record
 
 ### Phase 1: CEO review (mode: SELECTIVE EXPANSION, via /autoplan)
